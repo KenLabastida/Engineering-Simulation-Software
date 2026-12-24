@@ -701,3 +701,12 @@ html, body {
   .metrics-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .viewport-frame { height: 340px; }
 }
+
+/* Result check */
+.quality { border: 1px solid var(--border); border-left-width: 4px; border-radius: 6px; padding: 8px 10px; font-size: 12px; background: var(--surface-alt); }
+.quality strong { display: block; margin-bottom: 2px; }
+.quality ul { margin: 4px 0 0; padding-left: 16px; }
+.quality.ok { border-left-color: #16a34a; }
+.quality.check { border-left-color: #d97706; }
+.quality.unreliable { border-left-color: var(--danger); }
+#pe-drv-fields:empty { display: none; }

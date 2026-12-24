@@ -15,9 +15,10 @@ import numpy as np
 from scipy.spatial import cKDTree
 
 from backend.computations import build_engineering_computations
-from backend.geometry import compute_domain_bounds, export_solid_stl, voxelize_project
+from backend.framework.checks import check_flow
+from backend.geometry import compute_domain_bounds, export_solid_stl, grid_shape, voxelize_project
 from backend.materials import MaterialRegistry
-from backend.solver_cfd3d import RESOLUTIONS, trace_3d_streamlines
+from backend.solver_cfd3d import frontal_area, trace_3d_streamlines
 
 FOAM_ENV_DEFAULTS = {
     "WM_PROJECT_DIR": "/usr/share/openfoam",
@@ -278,7 +279,10 @@ boundary
     # Pick a point strictly in free air upstream/above the model for snappyHexMesh
     loc_x = x0 + 0.12 * (x1 - x0) if flow_axis != "-x" else x1 - 0.12 * (x1 - x0)
     loc_y = y0 + 0.72 * (y1 - y0)
-    loc_z = 0.5 * (z0 + z1)
+    # Nudge off any mesh plane: snappyHexMesh rejects a point lying exactly on a cell face
+    loc_x += 0.00137 * (x1 - x0)
+    loc_y += 0.00171 * (y1 - y0)
+    loc_z = z0 + 0.50713 * (z1 - z0)
 
     snappy = _foam_header("dictionary", "snappyHexMeshDict") + f"""castellatedMesh true;
 snap            true;
@@ -360,10 +364,7 @@ mergeTolerance 1e-6;
 """
     _write_text(case_dir / "system" / "snappyHexMeshDict", snappy)
 
-    rho = float(fluid["rho"])
     nu = float(fluid["nu"])
-    bmin = proj["bbox_min"]; bmax = proj["bbox_max"]
-    cofr = (0.5 * (bmin[0] + bmax[0]), 0.5 * (bmin[1] + bmax[1]), 0.5 * (bmin[2] + bmax[2]))
 
     control_dict = _foam_header("dictionary", "controlDict") + f"""application     simpleFoam;
 startFrom       startTime;
@@ -569,6 +570,37 @@ def _parse_foam_list_body(path: Path) -> str:
     return txt[open_idx + 1 : close_idx]
 
 
+def _ints(txt: str) -> np.ndarray:
+    return np.array(txt.split(), dtype=np.int64)
+
+
+def _parse_patch_fluxes(path: Path, patches: Dict[str, int]) -> Optional[Dict[str, float]]:
+    """Total volume flux (m3/s, outward positive) through each named boundary patch."""
+    if not path.exists():
+        return None
+    txt = path.read_text(encoding="utf-8", errors="ignore")
+    txt = txt[txt.find("boundaryField"):]
+    out: Dict[str, float] = {}
+    for name, n_faces in patches.items():
+        m = re.search(rf"\b{re.escape(name)}\s*\{{(.*?)\}}", txt, re.S)
+        if not m:
+            return None
+        lst = re.search(r"value\s+nonuniform\s+List<scalar>\s*\d*\s*\((.*?)\)", m.group(1), re.S)
+        uni = re.search(r"value\s+uniform\s+([-\d.eE+]+)", m.group(1))
+        if lst:
+            out[name] = float(sum(float(x) for x in lst.group(1).split()))
+        elif uni:
+            out[name] = float(uni.group(1)) * n_faces
+        else:
+            return None
+    return out
+
+
+def _patch_sizes(case_dir: Path) -> Dict[str, int]:
+    txt = (case_dir / "constant" / "polyMesh" / "boundary").read_text(encoding="utf-8", errors="ignore")
+    return {m.group(1): int(m.group(2)) for m in re.finditer(r"(\w+)\s*\{[^}]*?nFaces\s+(\d+)", txt, re.S)}
+
+
 def _parse_polymesh_centres_and_force(
     case_dir: Path,
     p_kin_cells: np.ndarray,
@@ -582,19 +614,20 @@ def _parse_polymesh_centres_and_force(
     points = np.asarray(pts_matches, dtype=np.float64)
 
     owner_body = _parse_foam_list_body(pm / "owner")
-    owner = np.fromstring(owner_body, dtype=np.int64, sep=" ")
+    owner = _ints(owner_body)
     nb_body = _parse_foam_list_body(pm / "neighbour")
-    neighbour = np.fromstring(nb_body, dtype=np.int64, sep=" ")
+    neighbour = _ints(nb_body)
 
     faces_body = _parse_foam_list_body(pm / "faces")
     face_matches = re.findall(r"\d+\(([^)]+)\)", faces_body)
     n_faces = len(face_matches)
-    n_cells = int(owner.max()) + 1 if owner.size else 0
+    # the last cell may own no face, so look in both lists
+    n_cells = int(max(owner.max(), neighbour.max() if neighbour.size else 0)) + 1 if owner.size else 0
     if n_cells == 0 or n_faces != owner.size:
         raise ValueError(f"Inconsistent polyMesh: n_faces={n_faces}, owner={owner.size}, n_cells={n_cells}")
 
     n_internal = neighbour.size
-    face_verts = [np.fromstring(s, dtype=np.int64, sep=" ") for s in face_matches]
+    face_verts = [_ints(s) for s in face_matches]
 
     cell_sum = np.zeros((n_cells, 3), dtype=np.float64)
     cell_cnt = np.zeros(n_cells, dtype=np.float64)
@@ -785,7 +818,7 @@ def run_openfoam(
     # Interpolate onto uniform 3D slice grid using cKDTree
     if progress_cb:
         progress_cb(93.0, n_iters, residuals[-1] if residuals else {}, "Interpolating FVM mesh to 3D slice grid...")
-    nx, ny, nz = RESOLUTIONS.get(resolution, RESOLUTIONS["draft"])
+    nx, ny, nz = grid_shape(dmin, dmax, resolution)
     vox = voxelize_project(proj, nx, ny, nz, dmin, dmax, registry, flow_mode="external")
     dx = float(vox["dx"]); dy = float(vox["dy"]); dz = float(vox["dz"])
     xs = dmin[0] + (np.arange(nx) + 0.5) * dx
@@ -818,7 +851,10 @@ def run_openfoam(
     p_max = float(np.max(p[act_f])) if np.any(act_f) else 0.0
 
     flow_speed = max(0.1, float(env.get("flow_speed_ms", 5.0)))
-    a_cross = (dmax[1] - dmin[1]) * (dmax[2] - dmin[2]) if flow_axis in ("+x", "-x") else (dmax[0] - dmin[0]) * (dmax[1] - dmin[1])
+    sizes = _patch_sizes(case_dir)
+    fluxes = _parse_patch_fluxes(latest_dir / "phi", {k: sizes[k] for k in ("inlet", "outlet") if k in sizes})
+    q_in = abs(fluxes["inlet"]) if fluxes else 0.0
+    q_out = abs(fluxes["outlet"]) if fluxes else 0.0
     streamlines = trace_3d_streamlines(u, v, w, T, active, vox["bc_mask"], dmin, dx, dy, dz, "external", flow_axis, n_lines=80, max_steps=95)
 
     all_mats = registry.get_by_id_map()
@@ -840,15 +876,26 @@ def run_openfoam(
         "char_length_m": max(proj["size_m"]),
         "v_max": v_max, "v_mean": v_mean,
         "p_min": p_min, "p_max": p_max, "delta_p_pa": max(0.0, p_max - p_min),
-        "q_in_m3s": float(flow_speed * a_cross), "q_out_m3s": float(flow_speed * a_cross),
+        "q_in_m3s": q_in, "q_out_m3s": q_out,
+        "mass_err_pct": 100.0 * abs(q_in - q_out) / q_in if q_in > 0 else None,
         "force_x_n": fx, "force_y_n": fy, "force_z_n": fz,
-        "frontal_area_m2": proj["size_m"][1] * proj["size_m"][2],
+        "frontal_area_m2": frontal_area(solid_mask > 0, (dx, dy, dz), flow_axis),
         "t_fluid_avg": t_amb, "t_solid_avg": t_amb, "t_solid_peak": t_amb,
-        "solar_absorbed_w": 0.0, "conductive_load_w": 0.0,
+        "solar_absorbed_w": 0.0,
     }
+    checks = check_flow(field_stats, rho, flow_speed)
+    drag = max(abs(fx), abs(fy), abs(fz))
+    along = (fx if flow_axis.endswith("x") else fz) * (1.0 if flow_axis.startswith("+") else -1.0)
+    if along < 0:
+        checks.append({"level": "error", "message": "The drag force points against the wind, which is not physical here. Check that the model is closed and not too thin for this mesh."})
+    if drag > 10.0 * 0.5 * rho * flow_speed**2 * max(field_stats["frontal_area_m2"], 1e-6):
+        checks.append({"level": "error", "message": f"A force of {drag:.3g} N is implausible for this size and speed. The run diverged."})
+    worst = max([v for k, v in residuals[-1].items() if k in ("Ux", "Uy", "Uz", "p")] or [0.0]) if residuals else 0.0
+    if worst > 0.01:
+        checks.append({"level": "warning", "message": f"Residuals are still high ({worst:.3g}). The solution has not settled."})
     comps = build_engineering_computations(
         proj, engine="openfoam", flow_mode="external", fluid=fluid, env=env,
-        grid_shape=(nx, ny, nz), field_stats=field_stats, part_results=part_results,
+        grid_shape=(nx, ny, nz), field_stats=field_stats, part_results=part_results, checks=checks, flow_axis=flow_axis,
     )
     comps["cards"]["fvm_cells"] = int(centres.shape[0])
 
@@ -866,6 +913,7 @@ def run_openfoam(
         "streamlines": streamlines,
         "residuals": residuals,
         "computations": comps,
+        "checks": checks,
         "openfoam_zip": str(zip_path),
         "logs": logs[-60:],
     }

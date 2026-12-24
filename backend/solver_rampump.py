@@ -3,21 +3,129 @@
 from __future__ import annotations
 
 import math
-from typing import Any, Dict, List
+from typing import Any, Dict
 
 import numpy as np
+
+from numba import njit
 
 from backend.fluids import get_fluid_properties
 from backend.materials import MaterialRegistry
 
 
-def _darcy_friction(rho: float, mu: float, diam: float, roughness_m: float, v_abs: float) -> tuple[float, float]:
+@njit(cache=True)
+def _darcy_friction(rho: float, mu: float, diam: float, roughness_m: float, v_abs: float):
     re = (rho * max(v_abs, 1e-3) * diam) / max(mu, 1e-7)
     if re < 2300.0:
         return min(0.2, 64.0 / max(re, 50.0)), re
     term = (roughness_m / (3.7 * diam)) + (5.74 / math.pow(re, 0.9))
     f = 0.25 / (math.log10(term) ** 2)
     return f, re
+
+
+@njit(cache=True)
+def _march(steps, sample_every, n, dt, dx, area, dd, rough, rho, mu, g, B, hs, hd, h_vap,
+           k_waste, k_check, v_crit, a_del, l_del, r_del, air0, init_head, gamma, t_skip):
+    """Method of characteristics with vapour pockets (discrete vapour cavity model).
+
+    Pressure cannot fall below the vapour pressure: a pocket opens instead, and water hammer
+    follows when it closes.
+    """
+    p_atm = 101325.0
+    h = np.full(n + 1, hs); qu = np.zeros(n + 1); qd = np.zeros(n + 1)
+    h2 = h.copy(); qu2 = qu.copy(); qd2 = qd.copy()
+    cav = np.zeros(n + 1); z = hs * (1.0 - np.arange(n + 1) / n)
+    air = air0 * (p_atm / (p_atm + rho * g * init_head)) ** (1.0 / gamma)
+    air_head = init_head
+    opening = 1.0; vel = 0.0; prev = 1.0; q_del = 0.0; q_w = 0.0; q_c = 0.0
+    peak = rho * g * hs / 1000.0; low = peak
+    m_in = m_out = d_l = w_l = window = cav_max = cav0 = 0.0
+    events = 0; nb = 0; ns = 0; started = False
+    beats = np.zeros(20000); cap = steps // sample_every + 2
+    ser = np.zeros((cap, 8)); prof = np.zeros((cap, n + 1))
+    bmax = -1e9; bmin = 1e9
+    for s in range(steps):
+        t = (s + 1) * dt
+        # 25% allowance on pipe friction for fittings, as in the first version
+        f, _ = _darcy_friction(rho, mu, dd, rough, abs(qu[n // 2]) / area)
+        R = 1.25 * f * dx / (2.0 * g * dd * area * area)
+        for i in range(1, n):
+            cp = h[i - 1] + B * qd[i - 1] - R * qd[i - 1] * abs(qd[i - 1])
+            cm = h[i + 1] - B * qu[i + 1] + R * qu[i + 1] * abs(qu[i + 1])
+            hv = h_vap + z[i]
+            hi = 0.5 * (cp + cm)
+            if cav[i] > 0.0 or hi < hv:
+                a = (cp - hv) / B; b = (hv - cm) / B
+                cav[i] += (b - a) * dt
+                if cav[i] > 0.0:
+                    h2[i] = hv; qu2[i] = a; qd2[i] = b; events += 1
+                    continue
+                cav[i] = 0.0
+            h2[i] = hi; qu2[i] = qd2[i] = (cp - cm) / (2.0 * B)
+        cm = h[1] - B * qu[1] + R * qu[1] * abs(qu[1])
+        v0 = (hs - cm) / B / area
+        h2[0] = hs - (1.5 * v0 * v0 / (2.0 * g) if v0 > 0 else 0.0)
+        qu2[0] = qd2[0] = (h2[0] - cm) / B
+
+        cp = h[n - 1] + B * qd[n - 1] - R * qd[n - 1] * abs(qd[n - 1])
+        v_drive = qu[n] / area
+        if opening > 0.001:
+            drag = max(v_drive, 0.0) / v_crit * (1.0 + 2.4 * (1.0 - opening))
+            vel = max(-110.0, min(65.0, vel + 220.0 * (1.0 - drag * drag) * dt))
+            opening = max(0.0, min(1.0, opening + vel * dt))
+            if opening <= 0.001:
+                opening = 0.0; vel = 0.0
+        elif h[n] < min(hs * 0.72, 1.8):
+            vel += 480.0 * dt
+            opening = max(0.0, min(1.0, opening + vel * dt))
+        else:
+            vel = 0.0
+        kw = k_waste * opening; crack = air_head + 0.35
+        lo = min(h_vap - 15.0, cp - 5.0); hi = max(cp, air_head + 10.0) + 5.0
+        for _ in range(40):
+            mid = 0.5 * (lo + hi)
+            q = (cp - mid) / B
+            if mid > 0.0: q -= kw * math.sqrt(mid)
+            if mid > crack: q -= k_check * math.sqrt(mid - crack)
+            if q > 0.0: lo = mid
+            else: hi = mid
+        hn = 0.5 * (lo + hi)
+        if cav[n] > 0.0 or hn < h_vap:
+            cav[n] -= (cp - h_vap) / B * dt
+            if cav[n] > 0.0:
+                hn = h_vap; events += 1
+            else:
+                cav[n] = 0.0
+        h2[n] = hn
+        q_w = kw * math.sqrt(hn) if hn > 0.0 else 0.0
+        q_c = k_check * math.sqrt(hn - crack) if hn > crack else 0.0
+        qu2[n] = (cp - hn) / B; qd2[n] = q_w + q_c
+
+        q_del = max(0.0, q_del + (air_head - hd - r_del * q_del * abs(q_del)) * g * a_del / l_del * dt)
+        air = max(air0 * 0.02, min(air0 * 0.999, air + (q_del - q_c) * dt))
+        air_head = max(0.0, (p_atm * (air0 / air) ** gamma - p_atm) / (rho * g))
+        h, h2 = h2, h; qu, qu2 = qu2, qu; qd, qd2 = qd2, qd
+        tot = cav.sum()
+        cav_max = max(cav_max, tot)
+        if t >= t_skip:
+            if not started:
+                started = True; cav0 = tot
+            m_in += qd[0] * dt; m_out += (q_w + q_c) * dt
+            d_l += q_del * dt * 1000.0; w_l += q_w * dt * 1000.0; window += dt
+        pk = rho * g * hn / 1000.0
+        bmax = max(bmax, pk); bmin = min(bmin, pk); peak = max(peak, pk); low = min(low, pk)
+        if prev > 0.25 and opening <= 0.25 and nb < beats.size:
+            beats[nb] = t; nb += 1
+        prev = opening
+        if (s + 1) % sample_every == 0 or s == steps - 1:
+            ser[ns, 0] = t; ser[ns, 1] = bmax if abs(bmax) > abs(bmin) else bmin
+            ser[ns, 2] = rho * g * air_head / 1000.0; ser[ns, 3] = qu[n] / area; ser[ns, 4] = opening
+            ser[ns, 5] = min(1.0, q_c / (area * 1.2)); ser[ns, 6] = q_del * 60000.0; ser[ns, 7] = q_w * 60000.0
+            for i in range(n + 1): prof[ns, i] = rho * g * h[i] / 1000.0
+            ns += 1; bmax = -1e9; bmin = 1e9
+    m_out += cav0 - cav.sum()  # water displaced by vapour pockets
+    head = np.array([ns, peak, low, m_in, m_out, d_l, w_l, air_head, air, events, cav_max * 1e6, window, nb], dtype=np.float64)
+    return head, beats, ser, prof
 
 
 def simulate_ram_pump(params: Dict[str, Any], registry: MaterialRegistry) -> Dict[str, Any]:
@@ -67,160 +175,27 @@ def simulate_ram_pump(params: Dict[str, Any], registry: MaterialRegistry) -> Dic
     l_del = max(hd * 1.4, 8.0)
     r_del = (0.028 * l_del) / (2.0 * g * d_del * a_del * a_del)
 
-    h_arr = np.full(n_seg + 1, hs, dtype=np.float64)
-    q_arr = np.zeros(n_seg + 1, dtype=np.float64)
-    h_new = np.empty_like(h_arr)
-    q_new = np.empty_like(q_arr)
-
     air_vol0 = air_vol_l / 1000.0
     init_head = hs if unprimed else max(hs, hd * 0.94)
-    p_init_abs = p_atm + rho * g * init_head
-    air_vol = air_vol0 * math.pow(p_atm / p_init_abs, 1.0 / gamma)
-    air_head = init_head
-
-    waste_open = 1.0
-    waste_vel = 0.0
-    prev_waste_open = 1.0
-    q_del = 0.0
-    q_waste = 0.0
-    q_chk = 0.0
-    total_del_l = 0.0
-    total_waste_l = 0.0
-    cav_events = 0
-    beat_times: List[float] = []
-
-    steps = int(min(45000, max(500, math.ceil(duration_s / dt_moc))))
+    steps = int(max(500, math.ceil(duration_s / dt_moc)))
     sample_every = max(1, steps // 360)
+    r = _march(steps, sample_every, n_seg, dt_moc, dx, area, dd, rough_m, rho, mu, g, b_imp, hs, hd, min_head_cav,
+               k_waste_base, k_check, v_crit, a_del, l_del, r_del, air_vol0, init_head, gamma, duration_s * 0.25)
+    n_s = int(r[0][0])
+    peak_p_kpa, min_p_kpa, mass_in, mass_out, total_del_l, total_waste_l, air_head, air_vol, cav_events, cav_max_ml, window = r[0][1:12].tolist()
+    beat_times = r[1][: int(r[0][12])].tolist()
+    t_s, p_body, p_air, v_dr, w_o, c_o, q_d, q_w = (col for col in r[2][:n_s].T)
+    ts = [round(float(x), 4) for x in t_s]
+    p_body_series = [round(float(x), 2) for x in p_body]
+    p_air_series = [round(float(x), 2) for x in p_air]
+    v_drive_series = [round(float(x), 3) for x in v_dr]
+    waste_series = [round(float(x), 3) for x in w_o]
+    check_series = [round(float(x), 3) for x in c_o]
+    q_del_series = [round(float(x), 2) for x in q_d]
+    q_waste_series = [round(float(x), 2) for x in q_w]
+    profiles = [[round(float(x), 1) for x in row] for row in r[3][2:n_s:3]]
 
-    ts: List[float] = []
-    p_body_series: List[float] = []
-    p_air_series: List[float] = []
-    v_drive_series: List[float] = []
-    waste_series: List[float] = []
-    check_series: List[float] = []
-    q_del_series: List[float] = []
-    q_waste_series: List[float] = []
-    profiles: List[List[float]] = []
-
-    bin_max_p = -1e9
-    bin_min_p = 1e9
-    peak_p_kpa = rho * g * hs / 1000.0
-    min_p_kpa = peak_p_kpa
-    last_f = 0.026
-    last_re = 50000.0
-    mass_in = 0.0
-    mass_out = 0.0
-
-    for s in range(steps):
-        t_now = (s + 1) * dt_moc
-        v_mid = abs(q_arr[n_seg // 2]) / area
-        f_darcy, re_now = _darcy_friction(rho, mu, dd, rough_m, v_mid)
-        last_f, last_re = f_darcy, re_now
-        r_seg = (f_darcy * dx * 1.25) / (2.0 * g * dd * area * area)
-
-        for i in range(1, n_seg):
-            cp = h_arr[i - 1] + b_imp * q_arr[i - 1] - r_seg * q_arr[i - 1] * abs(q_arr[i - 1])
-            cm = h_arr[i + 1] - b_imp * q_arr[i + 1] + r_seg * q_arr[i + 1] * abs(q_arr[i + 1])
-            hi = 0.5 * (cp + cm)
-            if hi - hs * (1.0 - i / n_seg) <= min_head_cav:
-                cav_events += 1
-            h_new[i] = hi
-            q_new[i] = 0.5 * (cp - cm) / b_imp
-
-        # Source reservoir BC
-        cm0 = h_arr[1] - b_imp * q_arr[1] + r_seg * q_arr[1] * abs(q_arr[1])
-        q_est = (hs - cm0) / b_imp
-        v0 = q_est / area
-        h_loss = 1.5 * v0 * v0 / (2.0 * g) if v0 > 0 else 0.0
-        h_new[0] = hs - h_loss
-        q_new[0] = (h_new[0] - cm0) / b_imp
-
-        # Downstream pump body junction
-        cp_n = h_arr[n_seg - 1] + b_imp * q_arr[n_seg - 1] - r_seg * q_arr[n_seg - 1] * abs(q_arr[n_seg - 1])
-        v_drive = q_arr[n_seg] / area
-        h_prev = h_arr[n_seg]
-
-        if waste_open > 0.001:
-            gap_boost = 1.0 + 2.4 * (1.0 - waste_open)
-            drag_ratio = (v_drive / v_crit if v_drive > 0 else 0.0) * gap_boost
-            accel = 220.0 * (1.0 - drag_ratio * drag_ratio)
-            waste_vel = max(-110.0, min(65.0, waste_vel + accel * dt_moc))
-            waste_open = max(0.0, min(1.0, waste_open + waste_vel * dt_moc))
-            if waste_open <= 0.001:
-                waste_open = 0.0
-                waste_vel = 0.0
-        else:
-            reopen_head = min(hs * 0.72, 1.8)
-            if h_prev < reopen_head:
-                waste_vel += 480.0 * dt_moc
-                waste_open = max(0.0, min(1.0, waste_open + waste_vel * dt_moc))
-            else:
-                waste_vel = 0.0
-
-        kw_open = k_waste_base * waste_open
-        h_crack = air_head + 0.35
-
-        lo = min(min_head_cav - 15.0, cp_n - 5.0)
-        hi = max(cp_n, air_head + 10.0) + 5.0
-        for _ in range(22):
-            mid = 0.5 * (lo + hi)
-            qp = (cp_n - mid) / b_imp
-            qw = kw_open * math.sqrt(mid) if mid > 0.0 else 0.0
-            qc = k_check * math.sqrt(mid - h_crack) if mid > h_crack else 0.0
-            if qp - qw - qc > 0.0:
-                lo = mid
-            else:
-                hi = mid
-        hn = 0.5 * (lo + hi)
-        h_new[n_seg] = hn
-        if hn <= min_head_cav:
-            cav_events += 1
-
-        q_waste = kw_open * math.sqrt(hn) if hn > 0.0 else 0.0
-        q_chk = k_check * math.sqrt(hn - h_crack) if hn > h_crack else 0.0
-        q_new[n_seg] = q_waste + q_chk
-
-        dq_del = ((air_head - hd - r_del * q_del * abs(q_del)) * g * a_del) / l_del
-        q_del = max(0.0, q_del + dq_del * dt_moc)
-        air_vol = max(air_vol0 * 0.08, min(air_vol0 * 0.96, air_vol + (q_del - q_chk) * dt_moc))
-        p_air_abs = p_atm * math.pow(air_vol0 / air_vol, gamma)
-        air_head = max(0.0, (p_air_abs - p_atm) / (rho * g))
-
-        h_arr[:] = h_new
-        q_arr[:] = q_new
-
-        if t_now >= duration_s * 0.25:
-            mass_in += q_arr[0] * dt_moc
-            mass_out += (q_waste + q_chk) * dt_moc
-            total_del_l += q_del * dt_moc * 1000.0
-            total_waste_l += q_waste * dt_moc * 1000.0
-
-        p_body_kpa = (rho * g * hn) / 1000.0
-        bin_max_p = max(bin_max_p, p_body_kpa)
-        bin_min_p = min(bin_min_p, p_body_kpa)
-        peak_p_kpa = max(peak_p_kpa, p_body_kpa)
-        min_p_kpa = min(min_p_kpa, p_body_kpa)
-
-        if prev_waste_open > 0.25 and waste_open <= 0.25:
-            beat_times.append(t_now)
-        prev_waste_open = waste_open
-
-        if (s + 1) % sample_every == 0 or s == steps - 1:
-            ts.append(round(t_now, 4))
-            p_plot = bin_max_p if abs(bin_max_p) > abs(bin_min_p) else bin_min_p
-            p_body_series.append(round(p_plot, 2))
-            p_air_series.append(round((rho * g * air_head) / 1000.0, 2))
-            v_drive_series.append(round(q_arr[n_seg] / area, 3))
-            waste_series.append(round(waste_open, 3))
-            check_series.append(round(min(1.0, q_chk / max(1e-6, area * 1.2)), 3))
-            q_del_series.append(round(q_del * 60000.0, 2))
-            q_waste_series.append(round(q_waste * 60000.0, 2))
-            if len(profiles) < 120 and (s + 1) % (sample_every * 3) == 0:
-                profiles.append([round((rho * g * float(hv)) / 1000.0, 1) for hv in h_arr])
-            bin_max_p = -1e9
-            bin_min_p = 1e9
-
-    eff_window_s = max(0.5, duration_s * 0.75)
+    eff_window_s = max(1e-6, window)  # the time actually simulated after start-up
     avg_q_del_lpm = (total_del_l / eff_window_s) * 60.0
     avg_q_waste_lpm = (total_waste_l / eff_window_s) * 60.0
     q_tot_m3s = (avg_q_del_lpm + avg_q_waste_lpm) / 60000.0
@@ -229,8 +204,8 @@ def simulate_ram_pump(params: Dict[str, Any], registry: MaterialRegistry) -> Dic
 
     p_in_w = rho * g * q_tot_m3s * hs
     p_out_w = rho * g * q_del_m3s * hd
-    eff_d = min(95.0, (q_del_m3s * hd) / (q_tot_m3s * hs) * 100.0) if q_tot_m3s > 1e-7 else 0.0
-    eff_r = min(95.0, (q_del_m3s * max(0.0, hd - hs)) / (q_waste_m3s * hs) * 100.0) if q_waste_m3s > 1e-7 else 0.0
+    eff_d = (q_del_m3s * hd) / (q_tot_m3s * hs) * 100.0 if q_tot_m3s > 1e-7 else 0.0
+    eff_r = (q_del_m3s * max(0.0, hd - hs)) / (q_waste_m3s * hs) * 100.0 if q_waste_m3s > 1e-7 else 0.0
     bpm = 0.0
     if len(beat_times) >= 2:
         bpm = 60.0 / max(0.05, (beat_times[-1] - beat_times[0]) / (len(beat_times) - 1))
@@ -266,6 +241,8 @@ def simulate_ram_pump(params: Dict[str, Any], registry: MaterialRegistry) -> Dic
         "static_delivery_kpa": round((rho * g * hd) / 1000.0, 2),
         "cavitation_detected": cav_events > 0,
         "cavitation_events": int(cav_events),
+        "vapour_pocket_ml": round(float(cav_max_ml), 2),
+        "simulated_s": round(steps * dt_moc, 2),
         "cav_margin_kpa": round(cav_margin_kpa, 2),
         "mass_error_pct": round(mass_err_pct, 4),
         "fluid": fluid,

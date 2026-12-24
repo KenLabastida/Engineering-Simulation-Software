@@ -10,7 +10,9 @@ Universal 3D CAD, multiphysics airflow & conjugate heat transfer (CHT), **OpenFO
 │   ├── materials.py         # 18 built-in materials, auto-classification & custom JSON registry
 │   ├── fluids.py            # Temperature-dependent fluid properties (Air, Water, Oil, Steam, Custom)
 │   ├── geometry.py          # .glb/.gltf/.obj/.stl/.ply import, unit scaling, primitives & Numba voxelizer
-│   ├── solver_cfd3d.py      # Numba-JIT 3D coupled Navier-Stokes + CHT + solar raycasting solver
+│   ├── framework/           # Drivers, components, solver plug-ins and result checks (see docs/FRAMEWORK.md)
+│   ├── solver_cfd3d.py      # Built-in 3D flow, fans/pumps/filters, heat and sunlight
+│   ├── solver_core3d.py     # Numba kernels: voxelizer, transport, pressure, heat
 │   ├── solver_openfoam.py   # OpenFOAM 1912 case generator & runner (blockMesh → snappyHexMesh → simpleFoam)
 │   ├── solver_rampump.py    # 1D MOC transient water-hammer hydraulic ram pump solver
 │   └── computations.py      # Engineering computation cards, part schedule & plain-text reports
@@ -24,9 +26,12 @@ Universal 3D CAD, multiphysics airflow & conjugate heat transfer (CHT), **OpenFO
 │   ├── aerohydro_3d_studio.html     # Zero-backend editable WebGL1 3D studio (opens directly in browser)
 │   └── fluid_simulation_studio.html # Earlier standalone CFD + hydraulic ram pump prototype
 ├── tests/
-│   └── test_backend.py      # End-to-end pytest suite (materials, CAD upload, CFD, OpenFOAM, ram pump)
+│   ├── test_backend.py      # End-to-end API tests
+│   └── test_validation.py   # Comparisons with hand calculations and published values
 └── requirements.txt
 ```
+
+**Before using a result, read [docs/VALIDATION.md](docs/VALIDATION.md)**: it lists what has been checked and the known limits.
 
 ## Quick Start
 
@@ -47,16 +52,17 @@ Open `standalone/aerohydro_3d_studio.html` directly in any modern browser to:
    sudo apt-get update && sudo apt-get install -y openfoam
    ```
    *(The solver automatically sets `WM_PROJECT_DIR=/usr/share/openfoam` and `FOAM_ETC=/usr/share/openfoam/etc` when present.)*
+   On macOS or Windows, skip this step or run the project in a Linux container. Everything except the OpenFOAM engine works without it.
 3. **Start the FastAPI server:**
    ```bash
-   uvicorn backend.main:app --host 0.0.0.0 --port 8000
+   uvicorn backend.main:app --port 8000
    ```
    Open `http://localhost:8000` in your browser.
 
 ## Running Tests
 
 ```bash
-PYTHONPATH=. pytest -v tests/test_backend.py
+python3 -m pytest -v tests
 ```
 
-The test suite verifies health & sample auto-classification, `.obj`/`.stl` millimeter unit scaling, custom material persistence, tropical house solar roof material effects, Venturi internal water Bernoulli pressure drop, OpenFOAM 1912 end-to-end vehicle aerodynamics (`openfoam_case.zip`), and hydraulic ram pump mass conservation & cavitation detection.
+The suite takes about two minutes. The OpenFOAM test is skipped when OpenFOAM is not installed.

@@ -13,9 +13,11 @@ import pytest
 import trimesh
 from fastapi.testclient import TestClient
 
-from backend.main import app, REGISTRY
+from backend.main import app
+from backend.solver_openfoam import check_openfoam_available
 
 client = TestClient(app)
+HAS_OPENFOAM = check_openfoam_available()["available"]
 
 
 def _wait_job(job_id: str, timeout_s: float = 180.0) -> dict:
@@ -33,7 +35,6 @@ def _wait_job(job_id: str, timeout_s: float = 180.0) -> dict:
 def test_1_health_and_samples_auto_classification():
     h = client.get("/api/health").json()
     assert h["status"] == "ok"
-    assert h["openfoam"]["available"] is True
 
     # Tropical house materials
     r = client.post("/api/projects/from-sample/tropical_house")
@@ -164,7 +165,7 @@ def test_4_cfd3d_tropical_house_solar_material_effect():
 
     # Verify slice and probe endpoints
     sl = client.get(f"/api/jobs/{j1_id}/slice?axis=z&index=16&field=temp")
-    assert sl.status_code == 200 and len(sl.json()["values"]) == 32
+    assert sl.status_code == 200 and len(sl.json()["values"]) == j1["grid_shape"][1]
     pr = client.get(f"/api/jobs/{j1_id}/probe?x=0&y=2.5&z=0")
     assert pr.status_code == 200 and math.isfinite(pr.json()["temp_c"])
 
@@ -204,10 +205,14 @@ def test_5_cfd3d_venturi_internal_water_bernoulli():
     p_in = client.get(f"/api/jobs/{jid}/probe?x=-1.8&y=0.72&z=0").json()
     p_throat = client.get(f"/api/jobs/{jid}/probe?x=0.0&y=0.72&z=0").json()
     print(f"\n[Venturi Water Check] Inlet v={p_in['speed_ms']:.2f} m/s P={p_in['p_pa']:.1f} Pa | Throat v={p_throat['speed_ms']:.2f} m/s P={p_throat['p_pa']:.1f} Pa")
-    assert p_throat["speed_ms"] > p_in["speed_ms"] * 1.15
-    assert p_throat["p_pa"] < p_in["p_pa"]
+    assert p_in["speed_ms"] == pytest.approx(1.0, rel=0.1)
+    assert p_throat["speed_ms"] == pytest.approx((0.5 / 0.24) ** 2, rel=0.1)  # continuity
+    ideal = 0.5 * 997.8 * ((0.5 / 0.24) ** 4 - 1.0)  # Bernoulli
+    assert p_in["p_pa"] - p_throat["p_pa"] == pytest.approx(ideal, rel=0.15)
+    assert j["computations"]["cards"]["pressure_forces"]["mass_err_pct"] < 0.1
 
 
+@pytest.mark.skipif(not HAS_OPENFOAM, reason="OpenFOAM is optional and not installed here")
 def test_6_openfoam_1912_aero_vehicle_end_to_end():
     proj = client.post("/api/projects/from-sample/aero_vehicle").json()["project"]
     pid = proj["project_id"]
@@ -228,7 +233,8 @@ def test_6_openfoam_1912_aero_vehicle_end_to_end():
     pf = j["computations"]["cards"]["pressure_forces"]
     print(f"\n[OpenFOAM 1912 Check] FVM cells={j['computations']['cards'].get('fvm_cells')} | Fx={pf['fx_n']:.1f} N | Cd={pf['cd']:.3f} | v_max={j['computations']['cards']['fluid']['v_max_ms']:.2f} m/s")
     assert j["computations"]["cards"].get("fvm_cells", 0) > 1000
-    assert abs(pf["fx_n"]) > 1.0
+    assert 0.3 < pf["cd"] < 1.3
+    assert pf["mass_err_pct"] < 1.0
     assert j["has_openfoam_zip"] is True
     rz = client.get(f"/api/jobs/{jid}/openfoam.zip")
     assert rz.status_code == 200

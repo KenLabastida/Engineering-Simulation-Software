@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-import math
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
+
+from backend.framework.checks import grade
 
 
 def build_engineering_computations(
@@ -15,6 +16,9 @@ def build_engineering_computations(
     grid_shape: tuple[int, int, int],
     field_stats: Dict[str, Any],
     part_results: List[Dict[str, Any]],
+    port_results: Optional[List[Dict[str, Any]]] = None,
+    checks: Optional[List[Dict[str, str]]] = None,
+    flow_axis: str = "+x",
 ) -> Dict[str, Any]:
     """Assemble structured computation cards and plain-text engineering report."""
     rho = float(fluid["rho"])
@@ -33,7 +37,8 @@ def build_engineering_computations(
     lc = max(0.05, float(field_stats.get("char_length_m", max(sx, sy, sz))))
     v_max = float(field_stats.get("v_max", 0.0))
     v_mean = float(field_stats.get("v_mean", 0.0))
-    v_ref = max(v_mean, inlet_speed, 0.01)
+    v_ref = max(float(field_stats.get("v_ref") or (inlet_speed if flow_mode == "external" else 0.0) or v_mean), 1e-3)
+    port_results, checks = port_results or [], checks or []
 
     reynolds = (rho * v_ref * lc) / max(mu, 1e-8)
     regime = "Laminar" if reynolds < 2300 else ("Transitional" if reynolds < 4000 else "Turbulent")
@@ -47,26 +52,29 @@ def build_engineering_computations(
     q_in = float(field_stats.get("q_in_m3s", 0.0))
     q_out = float(field_stats.get("q_out_m3s", q_in))
     m_dot = rho * max(q_in, q_out)
-    mass_err_pct = abs(q_in - q_out) / max(1e-9, q_in) * 100.0 if q_in > 1e-8 else 0.0
+    mass_err_pct = field_stats.get("mass_err_pct")  # None = not measured
+    mass_txt = f"{mass_err_pct:.3f}%" if mass_err_pct is not None else "not measured"
     hyd_power_w = abs(dp_pa * max(q_in, q_out))
 
     fx = float(field_stats.get("force_x_n", 0.0))
     fy = float(field_stats.get("force_y_n", 0.0))
     fz = float(field_stats.get("force_z_n", 0.0))
     a_front = max(0.01, float(field_stats.get("frontal_area_m2", sy * sz)))
-    cd = abs(fx) / max(1e-6, 0.5 * rho * max(inlet_speed, 0.1) ** 2 * a_front) if flow_mode == "external" else 0.0
+    drag = (fx if flow_axis.endswith("x") else fz) * (1.0 if flow_axis.startswith("+") else -1.0)
+    cd = drag / (0.5 * rho * inlet_speed**2 * a_front) if flow_mode == "external" and inlet_speed >= 0.1 else 0.0
 
     t_fluid_avg = float(field_stats.get("t_fluid_avg", t_amb))
     t_solid_peak = float(field_stats.get("t_solid_peak", t_amb))
     t_solid_avg = float(field_stats.get("t_solid_avg", t_amb))
     solar_absorbed_w = float(field_stats.get("solar_absorbed_w", 0.0))
-    cond_load_w = float(field_stats.get("conductive_load_w", 0.0))
+    cond_load_w = float(field_stats.get("heat_to_fluid_w", 0.0))
+    rad_w = float(field_stats.get("heat_radiated_w", 0.0))
+    heat_err = field_stats.get("heat_err_pct")
     dt_fluid = t_fluid_avg - t_amb
     buoy_accel = g * beta * dt_fluid
-    q_vent_w = m_dot * cp * dt_fluid
 
     nx, ny, nz = grid_shape
-    engine_label = "OpenFOAM 1912 (FVM RANS k-ω SST)" if engine == "openfoam" else "Built-in 3D Coupled NS + CHT (Numba JIT)"
+    engine_label = "OpenFOAM 1912 (FVM RANS k-ω SST)" if engine == "openfoam" else "Built-in 3D flow and heat (staggered grid)"
 
     cards = {
         "engine_label": engine_label,
@@ -95,7 +103,8 @@ def build_engineering_computations(
             "q_in_lpm": round(q_in * 60000.0, 2),
             "q_out_m3s": round(q_out, 5),
             "m_dot_kgs": round(m_dot, 4),
-            "mass_err_pct": round(mass_err_pct, 2),
+            "mass_err_pct": round(mass_err_pct, 3) if mass_err_pct is not None else None,
+            "drag_n": round(drag, 3),
             "power_w": round(hyd_power_w, 2),
             "fx_n": round(fx, 3),
             "fy_n": round(fy, 3),
@@ -112,10 +121,13 @@ def build_engineering_computations(
             "t_solid_avg_c": round(t_solid_avg, 2),
             "t_solid_peak_c": round(t_solid_peak, 2),
             "solar_absorbed_w": round(solar_absorbed_w, 1),
-            "conductive_load_w": round(cond_load_w, 1),
+            "heat_to_fluid_w": round(cond_load_w, 1),
+            "heat_radiated_w": round(rad_w, 1),
+            "heat_err_pct": round(heat_err, 2) if heat_err is not None else None,
             "buoy_accel_ms2": round(buoy_accel, 5),
-            "q_vent_w": round(q_vent_w, 1),
         },
+        "quality": grade(checks),
+        "ports": port_results,
     }
 
     part_lines = []
@@ -148,21 +160,28 @@ def build_engineering_computations(
         "2. MASS BALANCE, PRESSURE DROP & FORCES",
         f"   Pressure Range : {p_min:.1f} Pa .. {p_max:.1f} Pa (ΔP = {dp_pa:.1f} Pa = {dp_pa/1000:.3f} kPa)",
         f"   Volume Flow V̇  : Q_in = {q_in:.5f} m³/s ({q_in*60000:.1f} L/min) | Mass Flow ṁ = {m_dot:.4f} kg/s",
-        f"   Mass Error     : {mass_err_pct:.2f}% | Fluid Power (ΔP·V̇) = {hyd_power_w:.2f} W",
-        f"   Net Force (N)  : Fx = {fx:.2f} N | Fy = {fy:.2f} N | Fz = {fz:.2f} N" + (f" | C_d ≈ {cd:.3f}" if flow_mode == "external" else ""),
+        f"   Mass Error     : {mass_txt} | Fluid Power (ΔP·V̇) = {hyd_power_w:.2f} W",
+        f"   Net Force (N)  : Fx = {fx:.2f} N | Fy = {fy:.2f} N | Fz = {fz:.2f} N" + (f" | C_d ≈ {cd:.3f} (pressure drag, frontal area {a_front:.3f} m²)" if flow_mode == "external" else ""),
         "",
         "3. HEAT TRANSFER & SOLAR RADIATION",
         f"   Solar DNI      : {i_dni:.1f} W/m² | Absorbed Solar = {solar_absorbed_w:.0f} W",
         f"   Temperatures   : T_amb = {t_amb:.1f} °C | T_fluid,avg = {t_fluid_avg:.1f} °C | T_solid,avg = {t_solid_avg:.1f} °C | T_solid,peak = {t_solid_peak:.1f} °C",
         f"   Boussinesq a_b : g·β·ΔT = {buoy_accel:.5f} m/s² (g = {g:.2f} m/s²)",
-        f"   Heat Load      : Conductive Envelope ≈ {cond_load_w:.0f} W | Vent Removal Q̇ = {q_vent_w:.0f} W",
+        f"   Heat Balance   : To fluid = {cond_load_w:.0f} W | Radiated = {rad_w:.0f} W" + (f" | Imbalance = {heat_err:.2f}%" if heat_err is not None else ""),
         "",
         "4. 3D PER-PART MATERIAL & SURFACE TELEMETRY SCHEDULE",
         *part_lines,
     ])
+    if port_results:
+        report_lines += ["", "5. INLETS, OUTLETS, FANS AND RESISTANCES"]
+        for r in port_results:
+            tail = f"Δp={r['dp_pa']:.1f} Pa | {r['component']}" if "dp_pa" in r else f"P={r['p_pa']:.1f} Pa"
+            report_lines.append(f"   - {r['name'][:24].ljust(24)} | {r['role'].ljust(10)} | Q={r['q_m3s']:.5f} m³/s ({r['q_lpm']:.1f} L/min) | {tail}")
+    report_lines += ["", f"RESULT CHECK: {grade(checks).upper()}"] + [f"   [{c['level']}] {c['message']}" for c in checks]
 
     return {
         "cards": cards,
         "part_results": part_results,
+        "checks": checks,
         "report_text": "\n".join(report_lines),
     }

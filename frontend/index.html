@@ -225,7 +225,8 @@
                   <option value="cutout">Opening / Window Cutout</option>
                   <option value="inlet">Flow Inlet Port</option>
                   <option value="outlet">Flow Outlet Port</option>
-                  <option value="fan">Mechanical Fan / Blower</option>
+                  <option value="fan">Fan / Pump</option>
+                  <option value="resistance">Filter / Valve / Screen</option>
                   <option value="heater">Heat Source Block</option>
                 </select>
               </label>
@@ -239,15 +240,12 @@
             <!-- Boundary Condition Settings (shown for inlet/fan/heater) -->
             <div id="pe-bc-box" class="bc-box hidden">
               <div class="form-grid">
-                <label id="pe-bc-vel-wrap">
-                  <span>Port Speed (m/s)</span>
-                  <input id="pe-bc-vel" type="number" step="0.1" min="0" max="60" class="input mono" />
+                <label class="span-2">
+                  <span id="pe-drv-label">Set by</span>
+                  <select id="pe-drv-type" class="select"></select>
                 </label>
-                <label id="pe-bc-temp-wrap" class="hidden">
-                  <span>Heat Temp (°C)</span>
-                  <input id="pe-bc-temp" type="number" step="1" min="20" max="300" class="input mono" />
-                </label>
-                <label id="pe-bc-dir-wrap">
+                <div id="pe-drv-fields" class="form-grid span-2"></div>
+                <label id="pe-bc-dir-wrap" class="span-2">
                   <span>Flow Direction</span>
                   <select id="pe-bc-dir" class="select">
                     <option value="1,0,0">+X (Right)</option>
@@ -259,8 +257,9 @@
                   </select>
                 </label>
               </div>
+              <p id="pe-drv-desc" class="small muted"></p>
+              <p id="pe-drv-error" class="error-note hidden" role="alert"></p>
             </div>
-
             <!-- Material Assignment & Database Card -->
             <div class="mat-section">
               <div class="section-head">
@@ -377,14 +376,14 @@
                 <input type="radio" name="engine" value="cfd3d" checked />
                 <div>
                   <strong>3D Multiphysics CHT (Numba)</strong>
-                  <span class="small muted">Air/Water/Oil, Internal &amp; External, Conjugate Heat Transfer &amp; 3D Solar Shadows</span>
+                  <span class="small muted">Air, water or oil; inside or outside; fans, pumps, filters, heat and sunlight</span>
                 </div>
               </label>
               <label class="radio-card">
                 <input type="radio" name="engine" value="openfoam" />
                 <div>
                   <strong>OpenFOAM 1912 (RANS k-ω SST)</strong>
-                  <span class="small muted">Industrial FVM (blockMesh + snappyHexMesh + simpleFoam), External Aero &amp; Exact Drag Forces</span>
+                  <span class="small muted">Industrial FVM (blockMesh + snappyHexMesh + simpleFoam), External flow and drag only</span>
                 </div>
               </label>
             </div>
@@ -401,9 +400,9 @@
             <label>
               <span>Mesh Resolution</span>
               <select id="sim-res" class="select">
-                <option value="draft">Draft (Fast ~2s)</option>
-                <option value="standard" selected>Standard (~5s)</option>
-                <option value="fine">Fine (~12s)</option>
+                <option value="draft">Draft (~5 s)</option>
+                <option value="standard" selected>Standard (~20 s)</option>
+                <option value="fine">Fine (~1 min)</option>
               </select>
             </label>
             <label>
@@ -421,7 +420,7 @@
             </label>
             <label>
               <span>Inlet / Wind Speed (m/s)</span>
-              <input id="sim-speed" type="number" step="0.2" min="0.1" max="60" value="2.5" class="input mono" />
+              <input id="sim-speed" type="number" step="0.2" min="0" max="100" value="2.5" class="input mono" />
             </label>
             <label>
               <span>Ambient / Fluid Temp (°C)</span>
@@ -463,8 +462,12 @@
                 <span>Peak Solar (W/m²)</span>
                 <input id="sim-irr" type="number" step="25" min="0" max="1300" value="950" class="input mono" />
               </label>
-              <label class="span-2">
-                <span>Site Latitude (°N/S, e.g. Manila 14.6°)</span>
+              <label>
+                <span>Day of Year (1–366)</span>
+                <input id="sim-day" type="number" step="1" min="1" max="366" value="80" class="input mono" />
+              </label>
+              <label>
+                <span>Site Latitude (°, north +)</span>
                 <input id="sim-lat" type="number" step="0.5" min="-60" max="60" value="14.6" class="input mono" />
               </label>
             </div>
@@ -483,6 +486,7 @@
               <button id="btn-dl-of" class="btn btn-ghost hidden" type="button">OpenFOAM .ZIP</button>
             </div>
           </div>
+          <div id="quality-box" class="quality hidden" role="status"></div>
           <div id="comp-cards" class="comp-cards">
             <p class="small muted">Run a 3D simulation to generate substituted Reynolds, Bernoulli, force/drag, heat transfer, and solar computations for your model.</p>
           </div>
@@ -638,7 +642,8 @@
             <option value="cutout">Opening / Window Cutout</option>
             <option value="inlet">Flow Inlet Port</option>
             <option value="outlet">Flow Outlet Port</option>
-            <option value="fan">Mechanical Fan / Blower</option>
+            <option value="fan">Fan / Pump</option>
+            <option value="resistance">Filter / Valve / Screen</option>
             <option value="heater">Heat Source Block</option>
           </select>
         </label>

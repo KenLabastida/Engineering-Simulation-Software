@@ -2,22 +2,20 @@
 
 from __future__ import annotations
 
-import io
-import math
 import shutil
 import threading
 import time
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Literal, Optional
 
 import numpy as np
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
+from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from backend.fluids import FLUID_CATALOG, get_fluid_properties
 from backend.geometry import (
@@ -33,9 +31,11 @@ from backend.geometry import (
     project_dir,
     update_part,
 )
+from backend.framework import components, drivers, solvers
+from backend.framework.checks import grade
 from backend.materials import MaterialRegistry
-from backend.solver_cfd3d import run_cfd3d, warmup_numba_jit
-from backend.solver_openfoam import check_openfoam_available, run_openfoam
+from backend.solver_cfd3d import warmup_numba_jit
+from backend.solver_openfoam import check_openfoam_available
 from backend.solver_rampump import simulate_ram_pump
 
 FRONTEND_DIR = Path(__file__).resolve().parent.parent / "frontend"
@@ -57,7 +57,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="AeroHydro 3D Engineering Hybrid Studio", version="2.0.0", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=["http://localhost:8000", "http://127.0.0.1:8000"],
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -86,20 +86,21 @@ class MaterialSpec(BaseModel):
 
 
 class SimulateRequest(BaseModel):
-    engine: str = "cfd3d"          # 'cfd3d' | 'openfoam'
-    flow_mode: str = "external"    # 'external' | 'internal'
-    resolution: str = "standard"   # 'draft' | 'standard' | 'fine'
-    flow_axis: str = "+x"          # '+x' | '-x' | '+z' | '-z'
-    fluid_key: str = "air"
+    engine: str = "cfd3d"
+    flow_mode: Literal["external", "internal"] = "external"
+    resolution: Literal["draft", "standard", "fine"] = "standard"
+    flow_axis: Literal["+x", "-x", "+z", "-z"] = "+x"
+    fluid_key: Literal["air", "water", "oil", "steam", "custom"] = "air"
     custom_fluid: Optional[Dict[str, Any]] = None
-    flow_speed_ms: float = 2.5
-    temp_c: float = 27.0
-    gravity: float = 9.81
+    flow_speed_ms: float = Field(2.5, ge=0, le=100)
+    temp_c: float = Field(27.0, ge=-40, le=400)
+    gravity: float = Field(9.81, ge=0, le=30)
     thermal_enabled: bool = True
     solar_enabled: bool = True
-    time_of_day: float = 12.5
-    peak_irradiance_wm2: float = 950.0
-    latitude_deg: float = 14.6
+    time_of_day: float = Field(12.5, ge=0, le=24)
+    day_of_year: int = Field(80, ge=1, le=366)
+    peak_irradiance_wm2: float = Field(950.0, ge=0, le=1400)
+    latitude_deg: float = Field(14.6, ge=-89, le=89)
 
 
 # =============================================================================
@@ -153,6 +154,12 @@ def api_fluid_props(key: str = "air", temp_c: float = 25.0):
     return get_fluid_properties(key, temp_c)
 
 
+@app.get("/api/framework")
+def api_framework():
+    """Everything the UI needs to build its forms: drivers, components and solvers."""
+    return {"drivers": drivers.DRIVERS, "components": components.catalog(), "solvers": solvers.catalog()}
+
+
 # =============================================================================
 # SAMPLES & UNIVERSAL 3D PROJECTS
 # =============================================================================
@@ -176,6 +183,12 @@ def api_project_blank(name: str = "Custom 3D Model"):
     return {"project": proj, "model_url": f"/api/projects/{proj['project_id']}/model.glb"}
 
 
+def _safe_name(name: Optional[str], fallback: str) -> str:
+    """Keep only the file name, so an upload can never write outside its own folder."""
+    base = (name or "").replace("\\", "/").split("/")[-1].replace("\x00", "").strip()
+    return base if base not in ("", ".", "..") else fallback
+
+
 @app.post("/api/projects/upload")
 async def api_project_upload(
     file: UploadFile = File(...),
@@ -183,7 +196,7 @@ async def api_project_upload(
     unit: str = Form("m"),
     up_axis: str = Form("y"),
 ):
-    fname = file.filename or "uploaded.glb"
+    fname = _safe_name(file.filename, "uploaded.glb")
     ext = Path(fname).suffix.lower()
     if ext not in (".glb", ".gltf", ".obj", ".stl", ".ply"):
         raise HTTPException(status_code=400, detail=f"Unsupported 3D format '{ext}'. Use .glb, .gltf, .obj, .stl, or .ply.")
@@ -195,7 +208,7 @@ async def api_project_upload(
         main_path.write_bytes(content)
         if mtl_file is not None and mtl_file.filename:
             mtl_content = await mtl_file.read()
-            (tmp_dir / mtl_file.filename).write_bytes(mtl_content)
+            (tmp_dir / _safe_name(mtl_file.filename, "model.mtl")).write_bytes(mtl_content)
         proj = import_cad_file(main_path, fname, unit=unit, up_axis=up_axis, registry=REGISTRY)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Failed to parse 3D model: {exc}")
@@ -282,19 +295,11 @@ def _execute_sim_job(job_id: str, proj: Dict[str, Any], req: SimulateRequest) ->
             "time_of_day": req.time_of_day,
             "peak_irradiance_wm2": req.peak_irradiance_wm2,
             "latitude_deg": req.latitude_deg,
+            "day_of_year": req.day_of_year,
         }
-        if req.engine == "openfoam":
-            out = run_openfoam(
-                proj, pdir / "openfoam_case", REGISTRY, fluid, env,
-                flow_mode=req.flow_mode, resolution=req.resolution,
-                flow_axis=req.flow_axis, progress_cb=progress_cb,
-            )
-        else:
-            out = run_cfd3d(
-                proj, REGISTRY, fluid, env,
-                flow_mode=req.flow_mode, resolution=req.resolution,
-                flow_axis=req.flow_axis, progress_cb=progress_cb,
-            )
+        out = solvers.SOLVERS[req.engine].run(solvers.RunContext(
+            project=proj, registry=REGISTRY, fluid=fluid, env=env, flow_mode=req.flow_mode,
+            resolution=req.resolution, flow_axis=req.flow_axis, work_dir=pdir, progress_cb=progress_cb))
 
         fields = out["fields"]
         np.savez_compressed(
@@ -319,6 +324,8 @@ def _execute_sim_job(job_id: str, proj: Dict[str, Any], req: SimulateRequest) ->
             job["streamlines"] = out["streamlines"]
             job["residuals"] = out["residuals"]
             job["computations"] = out["computations"]
+            job["checks"] = out.get("checks", [])
+            job["quality"] = grade(job["checks"])
             job["logs"] = out["logs"]
             job["grid_shape"] = list(fields["u"].shape)
             job["dmin"] = [round(float(x), 4) for x in fields["dmin"]]
@@ -332,6 +339,7 @@ def _execute_sim_job(job_id: str, proj: Dict[str, Any], req: SimulateRequest) ->
             job = JOBS[job_id]
             job["status"] = "failed"
             job["elapsed_s"] = round(time.time() - t_start, 2)
+            job["quality"] = "failed"
             job["error"] = str(exc)
             job["message"] = f"Simulation failed: {str(exc)[:180]}"
 
@@ -342,6 +350,14 @@ def api_start_simulation(project_id: str, req: SimulateRequest):
         proj = load_project(project_id)
     except FileNotFoundError:
         raise HTTPException(status_code=404, detail="Project not found")
+    solver = solvers.SOLVERS.get(req.engine)
+    if solver is None:
+        raise HTTPException(status_code=422, detail=f"Unknown solver '{req.engine}'. Available: {', '.join(solvers.SOLVERS)}.")
+    problems = solver.problems(solvers.RunContext(
+        project=proj, registry=REGISTRY, fluid={}, env={}, flow_mode=req.flow_mode, resolution=req.resolution,
+        flow_axis=req.flow_axis, work_dir=project_dir(project_id), progress_cb=lambda *a: None))
+    if problems:
+        raise HTTPException(status_code=422, detail=" ".join(problems))
     job_id = uuid.uuid4().hex[:10]
     with JOBS_LOCK:
         JOBS[job_id] = {

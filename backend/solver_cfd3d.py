@@ -1,4 +1,9 @@
-"""Numba-JIT 3D Coupled Navier-Stokes + Multi-Material Conjugate Heat Transfer + Solar Raycasting Solver."""
+"""Built-in 3D solver: incompressible flow, buoyancy, fans/pumps/resistances, sunlight and
+steady conjugate heat transfer on a staggered grid.
+
+Pressures are gauge pressures relative to the outlet (or the open surroundings) and leave out the
+static weight of the fluid. See docs/VALIDATION.md for how results compare with known answers.
+"""
 
 from __future__ import annotations
 
@@ -6,456 +11,37 @@ import math
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import numpy as np
-from numba import njit, prange
 
+from backend import solver_core3d as K
 from backend.computations import build_engineering_computations
-from backend.geometry import compute_domain_bounds, voxelize_project
+from backend.framework.checks import check_flow
+from backend.framework.components import resolve_component
+from backend.framework.curves import eval_curve
+from backend.framework.drivers import resolve_driver
+from backend.geometry import compute_domain_bounds, grid_shape, port_axis, voxelize_project
 from backend.materials import MaterialRegistry
 
-RESOLUTIONS: Dict[str, Tuple[int, int, int]] = {
-    "draft": (44, 32, 32),
-    "standard": (60, 40, 40),
-    "fine": (76, 48, 48),
-}
+STEPS = {"draft": 160, "standard": 220, "fine": 280}
 
 
-def compute_sun_vector(time_of_day: float, latitude_deg: float = 14.6) -> Tuple[float, float, float, float]:
-    """Return unit vector pointing TOWARD the sun (sx, sy, sz) and sin(elevation)."""
-    t = float(time_of_day)
-    if t <= 6.0 or t >= 18.0:
+def compute_sun_vector(time_of_day: float, latitude_deg: float = 14.6, day_of_year: int = 80) -> Tuple[float, float, float, float]:
+    """Unit vector toward the sun (x east, y up, z south) and sin(elevation), in solar time."""
+    decl = math.radians(23.45) * math.sin(2 * math.pi * (284 + day_of_year) / 365.0)
+    lat = math.radians(max(-89.0, min(89.0, latitude_deg)))
+    ha = math.radians(15.0 * (float(time_of_day) - 12.0))
+    up = math.sin(lat) * math.sin(decl) + math.cos(lat) * math.cos(decl) * math.cos(ha)
+    if up <= 0.0:
         return (0.0, -1.0, 0.0, 0.0)
-    hour_frac = (t - 6.0) / 12.0
-    ang = hour_frac * math.pi  # 0 sunrise (+X east), pi/2 noon, pi sunset (-X west)
-    lat_rad = math.radians(max(-60.0, min(60.0, latitude_deg)))
-    sin_elev = math.sin(ang) * max(0.35, math.cos(lat_rad * 0.6))
-    sx = -math.cos(ang)
-    sy = max(0.05, sin_elev)
-    sz = 0.25 * math.sin(lat_rad) + 0.12
-    mag = math.sqrt(sx * sx + sy * sy + sz * sz)
-    return (sx / mag, sy / mag, sz / mag, max(0.0, min(1.0, sin_elev)))
+    east = -math.cos(decl) * math.sin(ha)
+    south = math.sin(lat) * math.cos(decl) * math.cos(ha) - math.cos(lat) * math.sin(decl)
+    return (east, up, south, up)
 
 
-@njit
-def _compute_3d_solar_flux(
-    solid_mask: np.ndarray,
-    mat_alpha: np.ndarray,
-    mat_trans: np.ndarray,
-    sx: float, sy: float, sz: float,
-    irradiance: float,
-    dx: float, dy: float, dz: float,
-    q_sol: np.ndarray,
-) -> None:
-    """3D DDA raycast solar flux from top (+Y) and sunward side boundary through glazing."""
-    nx, ny, nz = solid_mask.shape
-    q_sol[:] = 0.0
-    if irradiance <= 1.0 or sy <= 0.02:
-        return
-    # Travel direction from sun INTO scene
-    rx_dir = -sx
-    ry_dir = -sy
-    rz_dir = -sz
-    step = 0.48
-    max_steps = int((nx + ny + nz) * 2.5)
-
-    # Launch rays from top plane (+Y) with extended margins to cover tilted sun
-    pad_x = int(abs(rx_dir / max(0.15, abs(ry_dir))) * ny) + 2
-    pad_z = int(abs(rz_dir / max(0.15, abs(ry_dir))) * ny) + 2
-
-    for ox_i in range(-pad_x, nx + pad_x):
-        for oz_i in range(-pad_z, nz + pad_z):
-            fx = ox_i + 0.5
-            fy = ny - 0.05
-            fz = oz_i + 0.5
-            energy = irradiance
-            last_x = -1; last_y = -1; last_z = -1
-            for _ in range(max_steps):
-                ix = int(math.floor(fx))
-                iy = int(math.floor(fy))
-                iz = int(math.floor(fz))
-                if iy < 0:
-                    break
-                if ix >= 0 and ix < nx and iy >= 0 and iy < ny and iz >= 0 and iz < nz:
-                    if ix != last_x or iy != last_y or iz != last_z:
-                        last_x = ix; last_y = iy; last_z = iz
-                        sm = solid_mask[ix, iy, iz]
-                        if sm == 2:  # glazing: partially absorbs, mostly transmits
-                            val = energy * mat_alpha[ix, iy, iz]
-                            if val > q_sol[ix, iy, iz]:
-                                q_sol[ix, iy, iz] = val
-                            energy *= mat_trans[ix, iy, iz]
-                            if energy < 5.0:
-                                break
-                        elif sm == 1:  # opaque solid/roof
-                            val = energy * mat_alpha[ix, iy, iz]
-                            if val > q_sol[ix, iy, iz]:
-                                q_sol[ix, iy, iz] = val
-                            break
-                elif fx < -pad_x - 2 or fx > nx + pad_x + 2 or fz < -pad_z - 2 or fz > nz + pad_z + 2:
-                    break
-                fx += rx_dir * step
-                fy += ry_dir * step
-                fz += rz_dir * step
-
-
-@njit(parallel=True)
-def _advect_3d(
-    u: np.ndarray, v: np.ndarray, w: np.ndarray,
-    u0: np.ndarray, v0: np.ndarray, w0: np.ndarray,
-    T: np.ndarray, T0: np.ndarray,
-    active: np.ndarray, bc_mask: np.ndarray,
-    dt: float, dx: float, dy: float, dz: float,
-    nu: float, thermal_on: int, damp: float,
-) -> None:
-    nx, ny, nz = active.shape
-    inv_dx = dt / dx
-    inv_dy = dt / dy
-    inv_dz = dt / dz
-    # Simple viscous damping factor scaled by kinematic viscosity
-    visc_damp = math.exp(-nu * dt * 2.0 / max(1e-4, min(dx, min(dy, dz)) ** 2))
-    if visc_damp < 0.85:
-        visc_damp = 0.85
-    keep = damp * visc_damp
-
-    for ix in prange(1, nx - 1):
-        for iy in range(1, ny - 1):
-            for iz in range(1, nz - 1):
-                if active[ix, iy, iz] != 1:
-                    u[ix, iy, iz] = 0.0
-                    v[ix, iy, iz] = 0.0
-                    w[ix, iy, iz] = 0.0
-                    continue
-                if bc_mask[ix, iy, iz] == 1:
-                    continue
-
-                bx = ix - u0[ix, iy, iz] * inv_dx
-                by = iy - v0[ix, iy, iz] * inv_dy
-                bz = iz - w0[ix, iy, iz] * inv_dz
-
-                if bx < 0.5: bx = 0.5
-                elif bx > nx - 1.5: bx = nx - 1.5
-                if by < 0.5: by = 0.5
-                elif by > ny - 1.5: by = ny - 1.5
-                if bz < 0.5: bz = 0.5
-                elif bz > nz - 1.5: bz = nz - 1.5
-
-                i0 = int(math.floor(bx)); fx = bx - i0
-                j0 = int(math.floor(by)); fy = by - j0
-                k0 = int(math.floor(bz)); fz = bz - k0
-                i1 = i0 + 1; j1 = j0 + 1; k1 = k0 + 1
-
-                w000 = (1.0 - fx) * (1.0 - fy) * (1.0 - fz)
-                w100 = fx * (1.0 - fy) * (1.0 - fz)
-                w010 = (1.0 - fx) * fy * (1.0 - fz)
-                w110 = fx * fy * (1.0 - fz)
-                w001 = (1.0 - fx) * (1.0 - fy) * fz
-                w101 = fx * (1.0 - fy) * fz
-                w011 = (1.0 - fx) * fy * fz
-                w111 = fx * fy * fz
-
-                su = (
-                    w000 * u0[i0, j0, k0] + w100 * u0[i1, j0, k0] + w010 * u0[i0, j1, k0] + w110 * u0[i1, j1, k0]
-                    + w001 * u0[i0, j0, k1] + w101 * u0[i1, j0, k1] + w011 * u0[i0, j1, k1] + w111 * u0[i1, j1, k1]
-                )
-                sv = (
-                    w000 * v0[i0, j0, k0] + w100 * v0[i1, j0, k0] + w010 * v0[i0, j1, k0] + w110 * v0[i1, j1, k0]
-                    + w001 * v0[i0, j0, k1] + w101 * v0[i1, j0, k1] + w011 * v0[i0, j1, k1] + w111 * v0[i1, j1, k1]
-                )
-                sw = (
-                    w000 * w0[i0, j0, k0] + w100 * w0[i1, j0, k0] + w010 * w0[i0, j1, k0] + w110 * w0[i1, j1, k0]
-                    + w001 * w0[i0, j0, k1] + w101 * w0[i1, j0, k1] + w011 * w0[i0, j1, k1] + w111 * w0[i1, j1, k1]
-                )
-                u[ix, iy, iz] = max(-60.0, min(60.0, su * keep))
-                v[ix, iy, iz] = max(-60.0, min(60.0, sv * keep))
-                w[ix, iy, iz] = max(-60.0, min(60.0, sw * keep))
-
-                if thermal_on == 1:
-                    t_sum = 0.0
-                    wt = 0.0
-                    if active[i0, j0, k0] == 1: t_sum += w000 * T0[i0, j0, k0]; wt += w000
-                    if active[i1, j0, k0] == 1: t_sum += w100 * T0[i1, j0, k0]; wt += w100
-                    if active[i0, j1, k0] == 1: t_sum += w010 * T0[i0, j1, k0]; wt += w010
-                    if active[i1, j1, k0] == 1: t_sum += w110 * T0[i1, j1, k0]; wt += w110
-                    if active[i0, j0, k1] == 1: t_sum += w001 * T0[i0, j0, k1]; wt += w001
-                    if active[i1, j0, k1] == 1: t_sum += w101 * T0[i1, j0, k1]; wt += w101
-                    if active[i0, j1, k1] == 1: t_sum += w011 * T0[i0, j1, k1]; wt += w011
-                    if active[i1, j1, k1] == 1: t_sum += w111 * T0[i1, j1, k1]; wt += w111
-                    if wt > 0.01:
-                        T[ix, iy, iz] = t_sum / wt
-
-
-@njit
-def _compute_div_3d(
-    u: np.ndarray, v: np.ndarray, w: np.ndarray,
-    active: np.ndarray, bc_mask: np.ndarray,
-    dx: float, dy: float, dz: float,
-    rho: float, dt: float,
-    div: np.ndarray,
-) -> float:
-    nx, ny, nz = active.shape
-    scale = rho / max(1e-6, dt)
-    max_div = 0.0
-    for ix in range(1, nx - 1):
-        for iy in range(1, ny - 1):
-            for iz in range(1, nz - 1):
-                if active[ix, iy, iz] != 1:
-                    div[ix, iy, iz] = 0.0
-                    continue
-                if bc_mask[ix, iy, iz] == 2:
-                    div[ix, iy, iz] = 0.0
-                    continue
-                ux_p = u[ix + 1, iy, iz] if active[ix + 1, iy, iz] == 1 else 0.0
-                ux_m = u[ix - 1, iy, iz] if active[ix - 1, iy, iz] == 1 else 0.0
-                vy_p = v[ix, iy + 1, iz] if active[ix, iy + 1, iz] == 1 else 0.0
-                vy_m = v[ix, iy - 1, iz] if active[ix, iy - 1, iz] == 1 else 0.0
-                wz_p = w[ix, iy, iz + 1] if active[ix, iy, iz + 1] == 1 else 0.0
-                wz_m = w[ix, iy, iz - 1] if active[ix, iy, iz - 1] == 1 else 0.0
-                d_val = 0.5 * ((ux_p - ux_m) / dx + (vy_p - vy_m) / dy + (wz_p - wz_m) / dz)
-                ad = abs(d_val)
-                if ad > max_div:
-                    max_div = ad
-                div[ix, iy, iz] = -d_val * scale
-    return max_div
-
-
-@njit(parallel=True)
-def _sor_color_3d(
-    p: np.ndarray, div: np.ndarray,
-    active: np.ndarray, bc_mask: np.ndarray,
-    idx2: float, idy2: float, idz2: float,
-    omega: float, color: int,
-) -> None:
-    nx, ny, nz = active.shape
-    for ix in prange(1, nx - 1):
-        for iy in range(1, ny - 1):
-            start_z = 1 + ((ix + iy + color) & 1)
-            for iz in range(start_z, nz - 1, 2):
-                if active[ix, iy, iz] != 1:
-                    continue
-                if bc_mask[ix, iy, iz] == 2:
-                    p[ix, iy, iz] = 0.0
-                    continue
-                denom = 0.0
-                rhs = div[ix, iy, iz]
-                if active[ix - 1, iy, iz] == 1: rhs += p[ix - 1, iy, iz] * idx2; denom += idx2
-                if active[ix + 1, iy, iz] == 1: rhs += p[ix + 1, iy, iz] * idx2; denom += idx2
-                if active[ix, iy - 1, iz] == 1: rhs += p[ix, iy - 1, iz] * idy2; denom += idy2
-                if active[ix, iy + 1, iz] == 1: rhs += p[ix, iy + 1, iz] * idy2; denom += idy2
-                if active[ix, iy, iz - 1] == 1: rhs += p[ix, iy, iz - 1] * idz2; denom += idz2
-                if active[ix, iy, iz + 1] == 1: rhs += p[ix, iy, iz + 1] * idz2; denom += idz2
-                if denom > 1e-12:
-                    p_new = rhs / denom
-                    p[ix, iy, iz] = p[ix, iy, iz] + omega * (p_new - p[ix, iy, iz])
-
-
-@njit(parallel=True)
-def _project_vel_3d(
-    u: np.ndarray, v: np.ndarray, w: np.ndarray,
-    p: np.ndarray, active: np.ndarray, bc_mask: np.ndarray,
-    dt_over_rho: float, dx: float, dy: float, dz: float,
-) -> None:
-    nx, ny, nz = active.shape
-    sx = 0.5 * dt_over_rho / dx
-    sy = 0.5 * dt_over_rho / dy
-    sz = 0.5 * dt_over_rho / dz
-    for ix in prange(1, nx - 1):
-        for iy in range(1, ny - 1):
-            for iz in range(1, nz - 1):
-                if active[ix, iy, iz] != 1 or bc_mask[ix, iy, iz] == 1:
-                    continue
-                pc = p[ix, iy, iz]
-                px_m = p[ix - 1, iy, iz] if active[ix - 1, iy, iz] == 1 else pc
-                px_p = p[ix + 1, iy, iz] if active[ix + 1, iy, iz] == 1 else pc
-                py_m = p[ix, iy - 1, iz] if active[ix, iy - 1, iz] == 1 else pc
-                py_p = p[ix, iy + 1, iz] if active[ix, iy + 1, iz] == 1 else pc
-                pz_m = p[ix, iy, iz - 1] if active[ix, iy, iz - 1] == 1 else pc
-                pz_p = p[ix, iy, iz + 1] if active[ix, iy, iz + 1] == 1 else pc
-                u[ix, iy, iz] = max(-60.0, min(60.0, u[ix, iy, iz] - (px_p - px_m) * sx))
-                v[ix, iy, iz] = max(-60.0, min(60.0, v[ix, iy, iz] - (py_p - py_m) * sy))
-                w[ix, iy, iz] = max(-60.0, min(60.0, w[ix, iy, iz] - (pz_p - pz_m) * sz))
-
-
-@njit(parallel=True)
-def _step_thermal_3d(
-    T: np.ndarray, T0: np.ndarray,
-    u: np.ndarray, v: np.ndarray, w: np.ndarray,
-    solid_mask: np.ndarray, active: np.ndarray, bc_mask: np.ndarray,
-    mat_k: np.ndarray, mat_uval: np.ndarray, mat_rho_cp: np.ndarray,
-    q_sol: np.ndarray,
-    t_amb: float, kf_fluid: float,
-    heater_temp: float,
-    dt_th: float,
-) -> float:
-    """Multi-material conjugate heat transfer (solar + harmonic-mean conduction + fluid convection)."""
-    nx, ny, nz = solid_mask.shape
-    max_dt = 0.0
-    for ix in prange(1, nx - 1):
-        for iy in range(1, ny - 1):
-            for iz in range(1, nz - 1):
-                if bc_mask[ix, iy, iz] == 4:
-                    T[ix, iy, iz] = heater_temp
-                    continue
-                if active[ix, iy, iz] == -1:
-                    T[ix, iy, iz] = t_amb
-                    continue
-
-                sm = solid_mask[ix, iy, iz]
-                tc = T0[ix, iy, iz]
-
-                if sm == 1 or sm == 2:
-                    # Solid / glazing voxel: solar gain + sky cooling + harmonic-mean conduction
-                    qs = q_sol[ix, iy, iz]
-                    u_c = mat_uval[ix, iy, iz]
-                    k_c = mat_k[ix, iy, iz]
-                    # Pseudo-accelerated thermal equilibrium scaling preserving true material alpha/U/k differentiation!
-                    rc_scale = 1.0 / max(0.45, math.sqrt(mat_rho_cp[ix, iy, iz] / 1.4e6))
-                    # Solar equilibrium peak ~= t_amb + 0.042 * q_sol / h_loss (e.g. GI sheet ~58C, cool roof ~34C!)
-                    d_solar = qs * 0.0115 * rc_scale
-                    # Convective/radiative loss to ambient air on exposed faces
-                    d_loss = -0.22 * rc_scale * (tc - t_amb) if (qs > 1.0 or u_c > 0.0) else 0.0
-                    d_cond = 0.0
-
-                    # 6 neighbors
-                    for d_idx in range(6):
-                        ni = ix; nj = iy; nk = iz
-                        if d_idx == 0: ni -= 1
-                        elif d_idx == 1: ni += 1
-                        elif d_idx == 2: nj -= 1
-                        elif d_idx == 3: nj += 1
-                        elif d_idx == 4: nk -= 1
-                        else: nk += 1
-                        if bc_mask[ni, nj, nk] == 4:
-                            d_cond += 0.35 * (heater_temp - tc)
-                        elif solid_mask[ni, nj, nk] > 0:
-                            k_n = mat_k[ni, nj, nk]
-                            k_harm = (2.0 * k_c * k_n) / max(1e-5, k_c + k_n)
-                            # Normalize conduction cleanly so foam (0.032) blocks vs copper (385) spreads rapidly
-                            alpha_ij = min(0.18, 0.012 * math.log1p(k_harm * 4.0) + 0.008 * min(k_harm, 3.0))
-                            d_cond += alpha_ij * (T0[ni, nj, nk] - tc)
-                        elif active[ni, nj, nk] == 1:
-                            spd = math.sqrt(u[ni, nj, nk] ** 2 + v[ni, nj, nk] ** 2 + w[ni, nj, nk] ** 2)
-                            h_conv = (0.03 + 0.035 * min(spd, 6.0)) * min(1.5, max(0.15, u_c / 3.0))
-                            d_cond += h_conv * (T0[ni, nj, nk] - tc)
-
-                    t_new = max(-30.0, min(260.0, tc + (d_solar + d_loss + d_cond) * dt_th))
-                    T[ix, iy, iz] = t_new
-                else:
-                    # Active fluid voxel: diffusion + convective pickup from touching solids/heaters
-                    d_sum = 0.0
-                    spd = math.sqrt(u[ix, iy, iz] ** 2 + v[ix, iy, iz] ** 2 + w[ix, iy, iz] ** 2)
-                    k_diff = min(0.06, 0.018 + 0.012 * kf_fluid)
-                    for d_idx in range(6):
-                        ni = ix; nj = iy; nk = iz
-                        if d_idx == 0: ni -= 1
-                        elif d_idx == 1: ni += 1
-                        elif d_idx == 2: nj -= 1
-                        elif d_idx == 3: nj += 1
-                        elif d_idx == 4: nk -= 1
-                        else: nk += 1
-                        if bc_mask[ni, nj, nk] == 4:
-                            d_sum += (0.28 + 0.06 * min(spd, 6.0)) * (heater_temp - tc)
-                        elif solid_mask[ni, nj, nk] > 0:
-                            u_n = mat_uval[ni, nj, nk]
-                            h_pick = (0.04 + 0.03 * min(spd, 6.0)) * min(1.6, max(0.20, u_n / 2.2))
-                            d_sum += h_pick * (T0[ni, nj, nk] - tc)
-                        elif active[ni, nj, nk] == 1:
-                            d_sum += k_diff * (T0[ni, nj, nk] - tc)
-                    t_new = max(-30.0, min(220.0, tc + d_sum * dt_th))
-                    T[ix, iy, iz] = t_new
-
-                diff = abs(T[ix, iy, iz] - tc)
-                if diff > max_dt:
-                    max_dt = diff
-    return max_dt
-
-
-def _apply_outer_bcs(
-    u: np.ndarray, v: np.ndarray, w: np.ndarray, p: np.ndarray, T: np.ndarray,
-    active: np.ndarray, bc_mask: np.ndarray,
-    flow_mode: str, flow_axis: str, flow_speed: float, t_amb: float,
-    bc_dir_grid: Optional[np.ndarray], bc_vel_grid: Optional[np.ndarray],
-) -> None:
-    nx, ny, nz = active.shape
-    if flow_mode == "external":
-        vx, vy, vz = (flow_speed, 0.0, 0.0)
-        if flow_axis == "-x": vx = -flow_speed
-        elif flow_axis == "+z": vx, vz = 0.0, flow_speed
-        elif flow_axis == "-z": vx, vz = 0.0, -flow_speed
-
-        # Inlet / outlet tunnel faces
-        if flow_axis == "+x":
-            u[0, :, :] = vx; v[0, :, :] = 0.0; w[0, :, :] = 0.0; T[0, :, :] = t_amb
-            u[-1, :, :] = np.maximum(0.0, u[-2, :, :]); v[-1, :, :] = v[-2, :, :]; w[-1, :, :] = w[-2, :, :]; p[-1, :, :] = 0.0; T[-1, :, :] = T[-2, :, :]
-        elif flow_axis == "-x":
-            u[-1, :, :] = vx; v[-1, :, :] = 0.0; w[-1, :, :] = 0.0; T[-1, :, :] = t_amb
-            u[0, :, :] = np.minimum(0.0, u[1, :, :]); v[0, :, :] = v[1, :, :]; w[0, :, :] = w[1, :, :]; p[0, :, :] = 0.0; T[0, :, :] = T[1, :, :]
-        elif flow_axis == "+z":
-            u[:, :, 0] = 0.0; v[:, :, 0] = 0.0; w[:, :, 0] = vz; T[:, :, 0] = t_amb
-            u[:, :, -1] = u[:, :, -2]; v[:, :, -1] = v[:, :, -2]; w[:, :, -1] = np.maximum(0.0, w[:, :, -2]); p[:, :, -1] = 0.0; T[:, :, -1] = T[:, :, -2]
-        else:
-            u[:, :, -1] = 0.0; v[:, :, -1] = 0.0; w[:, :, -1] = vz; T[:, :, -1] = t_amb
-            u[:, :, 0] = u[:, :, 1]; v[:, :, 0] = v[:, :, 1]; w[:, :, 0] = np.minimum(0.0, w[:, :, 1]); p[:, :, 0] = 0.0; T[:, :, 0] = T[:, :, 1]
-
-        # Side & top open slip boundaries
-        if flow_axis in ("+x", "-x"):
-            u[:, :, 0] = u[:, :, 1]; v[:, :, 0] = v[:, :, 1]; w[:, :, 0] = 0.0; T[:, :, 0] = t_amb
-            u[:, :, -1] = u[:, :, -2]; v[:, :, -1] = v[:, :, -2]; w[:, :, -1] = 0.0; T[:, :, -1] = t_amb
-        else:
-            u[0, :, :] = 0.0; v[0, :, :] = v[1, :, :]; w[0, :, :] = w[1, :, :]; T[0, :, :] = t_amb
-            u[-1, :, :] = 0.0; v[-1, :, :] = v[-2, :, :]; w[-1, :, :] = w[-2, :, :]; T[-1, :, :] = t_amb
-
-        # Sky top (+Y): free outflow for rising thermal plumes; Ground (-Y): no-slip
-        u[:, -1, :] = u[:, -2, :]; v[:, -1, :] = np.maximum(0.0, v[:, -2, :]); w[:, -1, :] = w[:, -2, :]; p[:, -1, :] = 0.0; T[:, -1, :] = t_amb
-        u[:, 0, :] = 0.0; v[:, 0, :] = 0.0; w[:, 0, :] = 0.0; T[:, 0, :] = T[:, 1, :]
-
-    # Tagged 3D boundary zones (Inlet=1, Outlet=2, Fan=3)
-    in_mask = (bc_mask == 1) & (active == 1)
-    if np.any(in_mask):
-        if bc_dir_grid is not None and bc_vel_grid is not None:
-            u[in_mask] = bc_dir_grid[in_mask, 0] * bc_vel_grid[in_mask]
-            v[in_mask] = bc_dir_grid[in_mask, 1] * bc_vel_grid[in_mask]
-            w[in_mask] = bc_dir_grid[in_mask, 2] * bc_vel_grid[in_mask]
-        else:
-            u[in_mask] = flow_speed
-            v[in_mask] = 0.0
-            w[in_mask] = 0.0
-        T[in_mask] = t_amb
-
-    fan_mask = (bc_mask == 3) & (active == 1)
-    if np.any(fan_mask) and bc_dir_grid is not None and bc_vel_grid is not None:
-        u[fan_mask] = 0.5 * u[fan_mask] + 0.5 * bc_dir_grid[fan_mask, 0] * bc_vel_grid[fan_mask]
-        v[fan_mask] = 0.5 * v[fan_mask] + 0.5 * bc_dir_grid[fan_mask, 1] * bc_vel_grid[fan_mask]
-        w[fan_mask] = 0.5 * w[fan_mask] + 0.5 * bc_dir_grid[fan_mask, 2] * bc_vel_grid[fan_mask]
-
-    out_mask = (bc_mask == 2) & (active == 1)
-    if np.any(out_mask):
-        p[out_mask] = 0.0
-
-    # Zero inside blocked/inactive cells
-    blocked = active != 1
-    u[blocked] = 0.0
-    v[blocked] = 0.0
-    w[blocked] = 0.0
-
-
-def _sample_trilinear(arr: np.ndarray, gx: float, gy: float, gz: float) -> float:
-    nx, ny, nz = arr.shape
-    cx = max(0.0, min(nx - 1.001, gx))
-    cy = max(0.0, min(ny - 1.001, gy))
-    cz = max(0.0, min(nz - 1.001, gz))
-    i0 = int(cx); fx = cx - i0
-    j0 = int(cy); fy = cy - j0
-    k0 = int(cz); fz = cz - k0
-    i1 = i0 + 1; j1 = j0 + 1; k1 = k0 + 1
-    return float(
-        (1 - fx) * (1 - fy) * (1 - fz) * arr[i0, j0, k0]
-        + fx * (1 - fy) * (1 - fz) * arr[i1, j0, k0]
-        + (1 - fx) * fy * (1 - fz) * arr[i0, j1, k0]
-        + fx * fy * (1 - fz) * arr[i1, j1, k0]
-        + (1 - fx) * (1 - fy) * fz * arr[i0, j0, k1]
-        + fx * (1 - fy) * fz * arr[i1, j0, k1]
-        + (1 - fx) * fy * fz * arr[i0, j1, k1]
-        + fx * fy * fz * arr[i1, j1, k1]
-    )
+def beam_irradiance(peak: float, sin_elev: float) -> float:
+    """Clear-sky direct beam; `peak` is its value with the sun overhead (Meinel air-mass model)."""
+    if sin_elev <= 0.02:
+        return 0.0
+    return peak * 0.7 ** ((1.0 / sin_elev) ** 0.678 - 1.0)
 
 
 def trace_3d_streamlines(
@@ -465,151 +51,205 @@ def trace_3d_streamlines(
     flow_mode: str, flow_axis: str,
     n_lines: int = 84, max_steps: int = 90,
 ) -> List[List[List[float]]]:
-    """Integrate RK2 3D streamlines in world coordinates [[x,y,z,speed,temp], ...]."""
-    nx, ny, nz = active.shape
-    seeds: List[Tuple[float, float, float]] = []
-
-    if flow_mode == "internal":
-        in_pts = np.argwhere((bc_mask == 1) & (active == 1))
-        if len(in_pts) > 0:
-            step = max(1, len(in_pts) // max(1, n_lines))
-            for idx in range(0, len(in_pts), step):
-                p = in_pts[idx]
-                seeds.append((float(p[0]) + 0.5, float(p[1]) + 0.5, float(p[2]) + 0.5))
-    else:
-        rng = np.random.default_rng(42)
-        # Seed upstream sheet + core near model center so both wake & indoor circulation appear
+    """Integrate RK2 streamlines through cell-centred fields: [[x, y, z, speed, temp], ...]."""
+    n = np.array(active.shape)
+    rng = np.random.default_rng(42)
+    src = np.argwhere(np.isin(bc_mask, (1, 3)) & (active == 1))
+    seeds: List[np.ndarray] = []
+    if len(src):
+        k = n_lines if flow_mode == "internal" else n_lines // 2
+        seeds += list(src[rng.choice(len(src), min(k, len(src)), replace=False)] + 0.5)
+    if flow_mode != "internal":
+        ax = 0 if flow_axis.endswith("x") else 2
         for _ in range(int(n_lines * 0.65)):
-            if flow_axis == "+x":
-                seeds.append((2.0, float(rng.uniform(2, ny * 0.75)), float(rng.uniform(nz * 0.2, nz * 0.8))))
-            elif flow_axis == "-x":
-                seeds.append((nx - 2.5, float(rng.uniform(2, ny * 0.75)), float(rng.uniform(nz * 0.2, nz * 0.8))))
-            elif flow_axis == "+z":
-                seeds.append((float(rng.uniform(nx * 0.2, nx * 0.8)), float(rng.uniform(2, ny * 0.75)), 2.0))
-            else:
-                seeds.append((float(rng.uniform(nx * 0.2, nx * 0.8)), float(rng.uniform(2, ny * 0.75)), nz - 2.5))
-        fluid_pts = np.argwhere(active == 1)
-        if len(fluid_pts) > 0:
-            # Focus some seeds around central model box
-            mid = fluid_pts[
-                (fluid_pts[:, 0] > nx * 0.22) & (fluid_pts[:, 0] < nx * 0.68)
-                & (fluid_pts[:, 1] > 1) & (fluid_pts[:, 1] < ny * 0.65)
-                & (fluid_pts[:, 2] > nz * 0.25) & (fluid_pts[:, 2] < nz * 0.75)
-            ]
-            pool = mid if len(mid) > 10 else fluid_pts
-            picks = rng.choice(len(pool), size=min(int(n_lines * 0.35), len(pool)), replace=False)
-            for idx in picks:
-                p = pool[idx]
-                seeds.append((float(p[0]) + 0.5, float(p[1]) + 0.5, float(p[2]) + 0.5))
-
-    lines: List[List[List[float]]] = []
-    min_cell = min(dx, dy, dz)
-    for sx, sy, sz in seeds[:n_lines]:
-        gx, gy, gz = sx, sy, sz
-        line: List[List[float]] = []
-        for _ in range(max_steps):
-            ix, iy, iz = int(gx), int(gy), int(gz)
-            if ix < 0 or ix >= nx or iy < 0 or iy >= ny or iz < 0 or iz >= nz:
+            s = np.array([rng.uniform(0.2, 0.8) * n[0], rng.uniform(1, 0.7 * n[1]), rng.uniform(0.2, 0.8) * n[2]])
+            s[ax] = 1.5 if flow_axis[0] == "+" else n[ax] - 1.5
+            seeds.append(s)
+        fl = np.argwhere(active == 1)
+        lo, hi = n * [0.2, 0.0, 0.2], n * [0.7, 0.6, 0.8]
+        mid = fl[np.all((fl > lo) & (fl < hi), axis=1)]
+        pool = mid if len(mid) > 10 else fl
+        if len(pool):
+            seeds += list(pool[rng.choice(len(pool), min(int(n_lines * 0.35), len(pool)), replace=False)] + 0.5)
+    d = np.array([dx, dy, dz])
+    F = [np.ascontiguousarray(a, dtype=np.float64) for a in (u, v, w, T)]
+    lines = []
+    for g in seeds[: int(n_lines * 1.5)]:
+        g = np.array(g, float)
+        line = []
+        for _ in range(max_steps * 2):
+            c = np.floor(g).astype(int)
+            if np.any(c < 0) or np.any(c >= n) or active[tuple(c)] != 1:
                 break
-            if active[ix, iy, iz] != 1:
+            q = np.array([K._samp(f, *(g - 0.5)) for f in F[:3]])
+            sp = float(np.linalg.norm(q))
+            if sp < 1e-4:
                 break
-            u1 = _sample_trilinear(u, gx, gy, gz)
-            v1 = _sample_trilinear(v, gx, gy, gz)
-            w1 = _sample_trilinear(w, gx, gy, gz)
-            spd = math.sqrt(u1 * u1 + v1 * v1 + w1 * w1)
-            if spd < 1e-3:
-                break
-            temp = _sample_trilinear(T, gx, gy, gz)
-            wx = float(dmin[0] + gx * dx)
-            wy = float(dmin[1] + gy * dy)
-            wz = float(dmin[2] + gz * dz)
-            line.append([round(wx, 3), round(wy, 3), round(wz, 3), round(spd, 3), round(temp, 2)])
-
-            # Step ~0.6 cell length along local velocity
-            dt_l = (0.65 * min_cell) / spd
-            mx = gx + 0.5 * u1 * dt_l / dx
-            my = gy + 0.5 * v1 * dt_l / dy
-            mz = gz + 0.5 * w1 * dt_l / dz
-            u2 = _sample_trilinear(u, mx, my, mz)
-            v2 = _sample_trilinear(v, mx, my, mz)
-            w2 = _sample_trilinear(w, mx, my, mz)
-            gx += u2 * dt_l / dx
-            gy += v2 * dt_l / dy
-            gz += w2 * dt_l / dz
+            line.append([*(round(float(x), 3) for x in dmin + g * d), round(sp, 3), round(float(K._samp(F[3], *(g - 0.5))), 2)])
+            dt = 0.6 * d.min() / sp
+            gm = g + 0.5 * q * dt / d
+            g = g + np.array([K._samp(f, *(gm - 0.5)) for f in F[:3]]) * dt / d
         if len(line) >= 4:
             lines.append(line)
     return lines
 
 
-def _compute_part_telemetry(
-    proj: Dict[str, Any],
-    registry: MaterialRegistry,
-    part_grid: np.ndarray,
-    bc_part_grid: np.ndarray,
-    T: np.ndarray,
-    p: np.ndarray,
-    q_sol: np.ndarray,
-    dx: float, dy: float, dz: float,
-    t_amb: float,
-) -> Tuple[List[Dict[str, Any]], float, float, float, float, float]:
-    nx, ny, nz = part_grid.shape
-    all_mats = registry.get_by_id_map()
-    part_results: List[Dict[str, Any]] = []
-    tot_solar_w = 0.0
-    tot_cond_w = 0.0
-    fx = 0.0; fy = 0.0; fz = 0.0
-    cell_area_xy = dx * dy; cell_area_yz = dy * dz; cell_area_xz = dx * dz
+def frontal_area(solid: np.ndarray, h: Tuple[float, float, float], flow_axis: str) -> float:
+    ax = 0 if flow_axis.endswith("x") else 2
+    return float(solid.any(axis=ax).sum() * h[1] * h[2 if ax == 0 else 0])
 
-    # Precompute net pressure force on solid boundary faces
-    solid_b = part_grid >= 0
-    for ix in range(1, nx - 1):
-        for iy in range(1, ny - 1):
-            for iz in range(1, nz - 1):
-                if not solid_b[ix, iy, iz]:
-                    continue
-                if not solid_b[ix - 1, iy, iz]: fx += p[ix - 1, iy, iz] * cell_area_yz
-                if not solid_b[ix + 1, iy, iz]: fx -= p[ix + 1, iy, iz] * cell_area_yz
-                if not solid_b[ix, iy - 1, iz]: fy += p[ix, iy - 1, iz] * cell_area_xz
-                if not solid_b[ix, iy + 1, iz]: fy -= p[ix, iy + 1, iz] * cell_area_xz
-                if not solid_b[ix, iy, iz - 1]: fz += p[ix, iy, iz - 1] * cell_area_xy
-                if not solid_b[ix, iy, iz + 1]: fz -= p[ix, iy, iz + 1] * cell_area_xy
 
-    for idx, part in enumerate(proj["parts"]):
-        mat = all_mats.get(part["material_key"]) or registry.get("concrete")
-        mask = (part_grid == idx) | (bc_part_grid == idx)
-        if np.any(mask):
-            t_avg = float(np.mean(T[mask]))
-            t_peak = float(np.max(T[mask]))
-            # Pressure on adjacent fluid cells
-            p_avg = float(np.mean(p[mask]))
-            q_s_avg = float(np.mean(q_sol[mask]))
-            sol_w = float(np.sum(q_sol[mask]) * (dx * dz))
-            tot_solar_w += sol_w
-            if mat["behavior"] in ("roof", "solid", "glazing") and t_avg > t_amb:
-                tot_cond_w += mat["u_val"] * part["area_m2"] * 0.5 * (t_avg - t_amb)
-        else:
-            t_avg = t_amb; t_peak = t_amb; p_avg = 0.0; q_s_avg = 0.0; sol_w = 0.0
+def _faces(ct: np.ndarray, axis: int) -> np.ndarray:
+    """Face flags along one axis: solved between two cells unless both are ports or one is blocked."""
+    c = np.moveaxis(ct, axis, 0)
+    f = np.zeros((c.shape[0] + 1,) + c.shape[1:], np.int8)
+    a, b = c[:-1], c[1:]
+    f[1:-1] = ((a == 1) & (b > 0) & (b < 3)) | ((b == 1) & (a > 0) & (a < 3))
+    return np.ascontiguousarray(np.moveaxis(f, 0, axis))
 
-        part_results.append({
-            "part_id": part["part_id"],
-            "name": part["name"],
-            "role": part["role"],
-            "material_key": mat["key"],
-            "material_name": mat["name"],
-            "category": mat["category"],
-            "k": mat["k"],
-            "absorb": mat["absorb"],
-            "u_val": mat["u_val"],
-            "rho": mat["rho"],
-            "volume_m3": part["volume_m3"],
-            "t_avg_c": round(t_avg, 2),
-            "t_peak_c": round(t_peak, 2),
-            "p_avg_pa": round(p_avg, 2),
-            "solar_w": round(sol_w, 1),
-            "solar_flux_wm2": round(q_s_avg, 1),
-        })
 
-    return part_results, tot_solar_w, tot_cond_w, float(fx), float(fy), float(fz)
+class _Ports:
+    """Applies drivers and components to the face velocities and port pressures."""
+
+    def __init__(self, proj, vox, ct, F, flags, h, rho, gravity, flow_speed):
+        self.items: List[Dict[str, Any]] = []
+        self.h, self.rho = h, rho
+        bpg, solid = vox["bc_part_grid"], vox["solid_mask"] > 0
+        vol = h[0] * h[1] * h[2]
+        for idx, p in enumerate(proj["parts"]):
+            role = p["role"]
+            if role not in ("inlet", "outlet", "fan", "resistance"):
+                continue
+            cells = (bpg == idx) & ~solid
+            if not cells.any():
+                raise ValueError(f"{p['name']} does not overlap any open space on this grid. Check its position, or use a finer mesh.")
+            ax, sg = port_axis(p)
+            c = np.moveaxis(cells, ax, 0)
+            up = np.zeros((c.shape[0] + 1,) + c.shape[1:], bool)  # faces on the downstream side of port cells
+            (up[1:] if sg > 0 else up[:-1])[...] = c
+            both = np.zeros_like(up)
+            both[1:-1] = c[:-1] & c[1:]
+            flag = np.moveaxis(flags[ax], ax, 0)
+            vel = np.moveaxis(F[ax], ax, 0)
+            ar = vol / h[ax]
+            layers = c.any(axis=(1, 2)).sum()
+            a_vox = c.any(axis=0).sum() * ar
+            dims = [p["dims"][k] for k in range(3) if k != ax]
+            a_real = dims[0] * dims[1]
+            if p.get("is_watertight") and p["volume_m3"] > 0 and p["dims"][ax] > 0:
+                a_real = min(a_real, p["volume_m3"] / p["dims"][ax])
+            if role in ("fan", "resistance"):
+                a_real *= vox["port_clip"].get(idx, 1.0)
+            elif role == "inlet":
+                a_real = min(a_real, a_vox)
+            across = min(np.ptp(np.flatnonzero(c.any(axis=0).any(axis=k))) + 1 for k in (0, 1))
+            it = {"name": p["name"], "part_id": p["part_id"], "role": role, "ax": ax, "sg": sg, "area": a_real, "a_vox": a_vox,
+                  "ar": ar, "q": 0.0, "dp": 0.0, "cells": cells, "layers": int(layers), "across": int(across)}
+            if role in ("inlet", "outlet"):
+                drv = resolve_driver(p, flow_speed, rho, gravity)
+                if role == "inlet":
+                    ctm = np.moveaxis(ct, ax, 0)
+                    openf = np.zeros_like(up)
+                    if sg > 0:
+                        openf[1:-1] = c[:-1] & (ctm[1:] == 1)
+                    else:
+                        openf[1:-1] = c[1:] & (ctm[:-1] == 1)
+                    n_open = int(openf.sum())
+                    if n_open == 0:
+                        raise ValueError(f"{p['name']} points into a wall. Change its flow direction.")
+                    a_open = n_open * ar
+                    if drv["kind"] == "flux":
+                        q = drv["flow"] if "flow" in drv else drv["velocity"] * min(a_open, max(a_real, 0.6 * a_open))
+                        it.update(kind="flux", q=q, open=openf)
+                        # other faces of the port are closed; inner faces carry the same speed
+                        flag[openf] = 0
+                        vel[openf | (both & up)] = sg * q / a_open
+                    else:
+                        it.update(kind="pressure", drv=drv, open=openf, a_open=a_open, p=drv["p0"])
+                        ct[cells] = 2
+                else:
+                    if drv["kind"] != "pressure":
+                        raise ValueError(f"{p['name']}: an outlet needs a pressure.")
+                    it.update(kind="outlet", p=drv["p0"])
+                    ct[cells] = 2
+            else:
+                comp = resolve_component(p)
+                it.update(kind=role, type=comp["type"], inputs=comp["inputs"], up=up, open=up)
+                if comp["type"].fixed_speed:
+                    q = comp["inputs"]["speed_ms"] * a_real
+                    flag[up & (flag == 1)] = 0
+                    vel[up] = sg * q / a_vox
+                    it["q"] = q
+            self.items.append(it)
+
+    def set_outlet_faces(self, ct):
+        """Collect every solved face of the pressure ports, for flow accounting."""
+        for it in self.items:
+            if it["kind"] not in ("outlet", "pressure"):
+                continue
+            c = it["cells"]
+            it["io"] = []
+            for ax in range(3):
+                cm, tm = np.moveaxis(c, ax, 0), np.moveaxis(ct, ax, 0)
+                f = np.zeros((cm.shape[0] + 1,) + cm.shape[1:], np.int8)
+                f[1:-1] += (cm[:-1] & (tm[1:] == 1)).astype(np.int8)
+                f[1:-1] -= (cm[1:] & (tm[:-1] == 1)).astype(np.int8)
+                it["io"].append((ax, f, self.h[0] * self.h[1] * self.h[2] / self.h[ax]))
+
+    def flow(self, it, F) -> float:
+        """Net flow through the part, m3/s. Positive: in the set direction, or into the domain for ports."""
+        if it["kind"] == "flux":
+            return it["q"]
+        if "io" in it:
+            return float(sum((np.moveaxis(F[ax], ax, 0) * f).sum() * ar for ax, f, ar in it["io"]))
+        v = np.moveaxis(F[it["ax"]], it["ax"], 0)
+        return float(it["sg"] * v[it["up"]].sum() * it["ar"] / it["layers"])
+
+    def push(self, F, flags, dt):
+        """Half of the fan push. Applied before and after transport so that fluid passing through
+        a thin fan receives the full pressure rise whatever the time step."""
+        for it in self.items:
+            if it["kind"] == "fan" and not it["type"].fixed_speed:
+                v = np.moveaxis(F[it["ax"]], it["ax"], 0)
+                m = it["up"] & (np.moveaxis(flags[it["ax"]], it["ax"], 0) == 1)
+                v[m] += 0.5 * it["sg"] * dt * it["dp"] / (self.rho * it["layers"] * self.h[it["ax"]])
+
+    def force(self, F, flags, mob, dt):
+        for it in self.items:
+            if it["kind"] not in ("fan", "resistance") or it["type"].fixed_speed:
+                continue
+            q = self.flow(it, F)
+            v = np.moveaxis(F[it["ax"]], it["ax"], 0)
+            m = it["up"] & (np.moveaxis(flags[it["ax"]], it["ax"], 0) == 1)
+            length = it["layers"] * self.h[it["ax"]]
+            if it["kind"] == "fan":
+                it["q"] += 0.3 * (q - it["q"])
+                dp = it["type"].pressure(it["inputs"], max(it["q"], 0.0), it["area"], self.rho)
+                # grid opening differs from the true opening: restore the true outlet velocity pressure
+                dp -= 0.5 * self.rho * it["q"] * abs(it["q"]) * (1 / it["area"] ** 2 - 1 / it["a_vox"] ** 2)
+                it["dp"] += 0.3 * (dp - it["dp"])
+                v[m] += 0.5 * it["sg"] * dt * it["dp"] / (self.rho * length)
+            else:
+                k = it["type"].loss_k(it["inputs"]) * (it["a_vox"] / it["area"]) ** 2  # K refers to the true area
+                # implicit: the same factor scales the pressure gradient inside the projection
+                mb = np.moveaxis(mob[it["ax"]], it["ax"], 0)
+                was = it.setdefault("speed", np.abs(v[m]))
+                it["speed"] = was = was + 0.5 * (np.abs(v[m]) - was)
+                mb[m] = 1.0 / (1.0 + dt * k * was / (2.0 * length))
+                v[m] *= mb[m]
+                it["q"] = q
+
+    def pressures(self, F, P, dt):
+        for it in self.items:
+            if it["kind"] == "pressure":
+                q = max(self.flow(it, F), 0.0)
+                it["q"] += 0.3 * (q - it["q"])
+                p0 = eval_curve(it["drv"]["curve"], it["q"]) if "curve" in it["drv"] else it["drv"]["p0"]
+                it["p0"] = p0
+                target = p0 - 0.5 * self.rho * (it["q"] / it["a_open"]) ** 2
+                it["p"] += 0.3 * (target - it["p"])
+            if it["kind"] in ("pressure", "outlet"):
+                P[it["cells"]] = it["p"] * dt / self.rho
 
 
 def run_cfd3d(
@@ -622,245 +262,465 @@ def run_cfd3d(
     flow_axis: str = "+x",
     progress_cb: Optional[Callable[[float, int, Dict[str, float], str], None]] = None,
 ) -> Dict[str, Any]:
-    """Run full 3D coupled Navier-Stokes + CHT + solar solver and return fields & computations."""
-    nx, ny, nz = RESOLUTIONS.get(resolution, RESOLUTIONS["standard"])
-    dmin, dmax = compute_domain_bounds(proj, flow_mode=flow_mode, flow_axis=flow_axis)
-    if progress_cb:
-        progress_cb(5.0, 0, {}, f"Voxelizing 3D model onto {nx}×{ny}×{nz} grid...")
-
+    """Solve the project and return fields, computations, checks and streamlines."""
+    say = progress_cb or (lambda *a: None)
+    dmin, dmax = compute_domain_bounds(proj, flow_mode=flow_mode, flow_axis=flow_axis, calm=float(env.get("flow_speed_ms", 2.5)) < 0.05)
+    nx, ny, nz = grid_shape(dmin, dmax, resolution, flow_mode)
+    say(4.0, 0, {}, f"Converting the 3D model to a {nx}×{ny}×{nz} grid...")
     vox = voxelize_project(proj, nx, ny, nz, dmin, dmax, registry, flow_mode=flow_mode)
-    solid_mask = vox["solid_mask"]
-    active = vox["active"]
-    bc_mask = vox["bc_mask"]
-    part_grid = vox["part_grid"]
-    bc_part_grid = vox["bc_part_grid"]
-    dx = float(vox["dx"]); dy = float(vox["dy"]); dz = float(vox["dz"])
+    solid, active, part_grid = vox["solid_mask"], vox["active"], vox["part_grid"]
+    blocked = active != 1
+    h = np.array([vox["dx"], vox["dy"], vox["dz"]], float)
 
-    flow_speed = max(0.05, float(env.get("flow_speed_ms", 2.5)))
+    speed_in = max(0.0, float(env.get("flow_speed_ms", 2.5)))
     t_amb = float(env.get("temp_c", 27.0))
     gravity = float(env.get("gravity", 9.81))
-    thermal_on = bool(env.get("thermal_enabled", True))
-    solar_on = bool(env.get("solar_enabled", False)) and thermal_on
-    time_of_day = float(env.get("time_of_day", 12.5))
-    peak_irr = float(env.get("peak_irradiance_wm2", 950.0))
-    latitude = float(env.get("latitude_deg", 14.6))
+    thermal = bool(env.get("thermal_enabled", True))
+    solar = thermal and bool(env.get("solar_enabled", False))
+    rho, nu, beta = float(fluid["rho"]), float(fluid["nu"]), float(fluid["beta"])
+    kf, rhocp = float(fluid["k_f"]), rho * float(fluid["cp"])
+    pr = max(float(fluid["prandtl"]), 1e-3)
 
-    rho = float(fluid["rho"])
-    nu = float(fluid["nu"])
-    beta = float(fluid["beta"])
-    kf = float(fluid["k_f"])
-
-    # Per-voxel BC direction & velocity overrides from tagged inlet/fan parts
-    bc_dir_grid = np.zeros((nx, ny, nz, 3), dtype=np.float32)
-    bc_vel_grid = np.zeros((nx, ny, nz), dtype=np.float32)
-    heater_temp = 75.0
-    for idx, p_meta in enumerate(proj["parts"]):
-        role = p_meta["role"]
-        if role not in ("inlet", "fan", "heater"):
-            continue
-        pbc = p_meta.get("bc", {})
-        if role == "heater":
-            heater_temp = max(heater_temp, float(pbc.get("temp_c", 80.0)))
-            continue
-        sel = bc_part_grid == idx
-        if not np.any(sel):
-            continue
-        dvec = pbc.get("direction", [1.0, 0.0, 0.0])
-        mag = max(1e-6, math.sqrt(sum(float(x) ** 2 for x in dvec)))
-        bc_dir_grid[sel, 0] = float(dvec[0]) / mag
-        bc_dir_grid[sel, 1] = float(dvec[1]) / mag
-        bc_dir_grid[sel, 2] = float(dvec[2]) / mag
-        # Use flow_speed if user hasn't explicitly customized inlet speed or keep higher of part speed / env speed
-        part_v = float(pbc.get("velocity_ms", 0.0))
-        bc_vel_grid[sel] = part_v if part_v > 0.05 else flow_speed
-
-    # Allocate 3D fields
-    u = np.zeros((nx, ny, nz), dtype=np.float32)
-    v = np.zeros((nx, ny, nz), dtype=np.float32)
-    w = np.zeros((nx, ny, nz), dtype=np.float32)
-    u0 = np.zeros_like(u); v0 = np.zeros_like(v); w0 = np.zeros_like(w)
-    p = np.zeros((nx, ny, nz), dtype=np.float32)
-    div = np.zeros((nx, ny, nz), dtype=np.float32)
-    T = np.full((nx, ny, nz), t_amb, dtype=np.float32)
-    T0 = np.full((nx, ny, nz), t_amb, dtype=np.float32)
-    q_sol = np.zeros((nx, ny, nz), dtype=np.float32)
-
-    # Compute 3D Solar Raycasting once (or if solar enabled)
-    i_dni = 0.0
-    if solar_on:
-        sx, sy, sz, sin_elev = compute_sun_vector(time_of_day, latitude)
-        i_dni = peak_irr * math.pow(sin_elev, 0.78) if sin_elev > 0.01 else 0.0
-        if progress_cb:
-            progress_cb(10.0, 0, {}, f"Raycasting 3D solar flux ({i_dni:.0f} W/m²)...")
-        _compute_3d_solar_flux(solid_mask, vox["mat_alpha"], vox["mat_trans"], sx, sy, sz, i_dni, dx, dy, dz, q_sol)
-
-    # Pre-seed gentle uniform flow for faster external convergence
+    # ---- cell types, face flags and boundary values
+    ct = (active == 1).astype(np.int8)
+    bpg = vox["bc_part_grid"]
+    for idx, p in enumerate(proj["parts"]):
+        if p["role"] in ("inlet", "outlet"):
+            is_flux = p["role"] == "inlet" and resolve_driver(p, speed_in, rho, gravity)["kind"] == "flux"
+            ct[(bpg == idx) & ~blocked] = 3 if is_flux else 2
+    flags = [_faces(ct, a) for a in range(3)]
+    F = [np.zeros(f.shape) for f in flags]
+    ax_ext, sg_ext = (0 if flow_axis.endswith("x") else 2), (1 if flow_axis[0] == "+" else -1)
     if flow_mode == "external":
-        vx, vz = (flow_speed, 0.0)
-        if flow_axis == "-x": vx = -flow_speed
-        elif flow_axis == "+z": vx, vz = 0.0, flow_speed
-        elif flow_axis == "-z": vx, vz = 0.0, -flow_speed
-        act_mask = active == 1
-        u[act_mask] = vx
-        w[act_mask] = vz
+        fluid1 = ct == 1
+        f, v = np.moveaxis(flags[ax_ext], ax_ext, 0), np.moveaxis(F[ax_ext], ax_ext, 0)
+        c = np.moveaxis(fluid1, ax_ext, 0)
+        inn, out = (0, -1) if sg_ext > 0 else (-1, 0)
+        v[inn][c[inn]] = sg_ext * speed_in
+        f[out][c[out]] = 2
+        flags[1][:, -1, :][fluid1[:, -1, :]] = 2
+        if speed_in < 0.05:  # still air: every side is open
+            f[inn][c[inn]] = 2
+            v[inn] = 0.0
+        F[ax_ext][flags[ax_ext] == 1] = sg_ext * speed_in
+    ports = _Ports(proj, vox, ct, F, flags, h, rho, gravity, speed_in)
+    ports.set_outlet_faces(ct)
+    has_open = (ct == 2).any() or any((f == 2).any() for f in flags)
+    if not has_open and any(i["kind"] == "flux" for i in ports.items):
+        raise ValueError("Fluid enters but has nowhere to leave. Add an outlet.")
 
-    # Pre-seed heater temp
-    T[bc_mask == 4] = heater_temp
+    mob = [np.ones(f.shape) for f in flags]
+    system = K.build_matrix(ct, *flags, *mob, h)
+    resists = any(i["kind"] == "resistance" for i in ports.items)
+    wall = np.ascontiguousarray((ct == 0))
+    known = [flg != 0 for flg in flags]
+    for a in range(3):  # prescribed non-zero faces are known too
+        known[a] |= F[a] != 0
+    P = np.zeros(ct.shape)
+    T = np.full(ct.shape, t_amb)
+    tport = np.full(ct.shape, t_amb)
+    rough = float(np.mean(vox["mat_rough"][solid > 0])) if (solid > 0).any() else 0.0
 
-    n_iters = {"draft": 65, "standard": 95, "fine": 120}.get(resolution, 95)
-    min_h = min(dx, dy, dz)
-    # Stable CFL-bounded timestep
-    dt = min(0.25, 0.45 * min_h / max(0.5, flow_speed))
-    idx2 = 1.0 / (dx * dx); idy2 = 1.0 / (dy * dy); idz2 = 1.0 / (dz * dz)
-    sor_iters = 26 if flow_mode == "internal" else 18
-    omega = 1.55
+    # ---- heat set-up
+    is_solid = (solid > 0).astype(np.int8)
+    heat = thermal and is_solid.any()
+    dni, p_drive = 0.0, 0.0
+    qf = np.zeros(ct.shape + (6,))
+    sel_part = part_grid.astype(np.int64)
+    if heat:
+        kmat = np.maximum(vox["mat_k"].astype(float), 1e-3)
+        thick, afac = np.full(ct.shape, 1e9), np.ones(ct.shape)
+        for idx, p in enumerate(proj["parts"]):
+            m = sel_part == idx
+            if not m.any():
+                continue
+            if p["area_m2"] > 0:
+                thick[m] = max(2.0 * p["volume_m3"] / p["area_m2"], 2e-4)
+                stair = 0.0
+                for a in range(3):
+                    mm = np.moveaxis(m, a, 0)
+                    pad = np.pad(mm, ((1, 1), (0, 0), (0, 0)))
+                    stair += (pad[1:] != pad[:-1]).sum() * h.prod() / h[a]
+                afac[m] = np.clip(p["area_m2"] / stair, 0.4, 1.2)
+        fixed = np.zeros(ct.shape, bool)
+        watts = np.zeros(ct.shape)
+        for idx, p in enumerate(proj["parts"]):
+            m = sel_part == idx
+            if p["role"] == "heater" and m.any():
+                drv = resolve_driver(p, speed_in, rho, gravity)
+                if drv["kind"] == "heat":
+                    watts[m] = drv["watts"] / m.sum()
+                else:
+                    fixed[m] = True
+                    T[m] = drv["temp_c"]
+        if solar:
+            sun = compute_sun_vector(env.get("time_of_day", 12.0), float(env.get("latitude_deg", 14.6)), int(env.get("day_of_year", 80)))
+            dni = beam_irradiance(float(env.get("peak_irradiance_wm2", 950.0)), sun[3])
+            glass = np.where(solid == 2, 2, is_solid).astype(np.int8)
+            K.solar_faces(glass, vox["mat_trans"].astype(float), sun[:3], dni, h, qf)
+        Tn = T.copy()
+        G, S = np.zeros(ct.shape), np.zeros(ct.shape)
+        HC, TS = np.zeros(ct.shape + (6,)), np.full(ct.shape + (6,), t_amb)
+        alpha, eps, rgh = (vox[k].astype(float) for k in ("mat_alpha", "mat_eps", "mat_rough"))
+        open_cell = ct > 0
 
+        def solids(cc, its):
+            K.surface_state(is_solid, open_cell, Tn, T, *cc, qf, alpha, eps, kmat, thick, afac, rgh, h, nu, pr, kf, rhocp,
+                            gravity * beta, t_amb, G, S, HC, TS)
+            K.solve_solids(is_solid, kmat, fixed, G, S + watts, Tn, h, its)
+
+    def centres(FF):
+        out = [0.5 * (FF[0][1:] + FF[0][:-1]), 0.5 * (FF[1][:, 1:] + FF[1][:, :-1]), 0.5 * (FF[2][:, :, 1:] + FF[2][:, :, :-1])]
+        port = ct == 2
+        if port.any():  # pressure-port cells take the velocity of their neighbours (display only)
+            for a in range(3):
+                out[a][port] = 0.0
+            kn = ct == 1
+            for _ in range(8):
+                todo = port & ~kn
+                if not todo.any():
+                    break
+                num, s = np.zeros(ct.shape), [np.zeros(ct.shape) for _ in range(3)]
+                for ax in range(3):
+                    for sh in (1, -1):
+                        k2 = np.roll(kn, sh, ax)
+                        num += k2
+                        for a in range(3):
+                            s[a] += np.roll(out[a], sh, ax) * k2
+                m = todo & (num > 0)
+                for a in range(3):
+                    out[a][m] = s[a][m] / num[m]
+                kn = kn | m
+        for a in range(3):
+            out[a][blocked] = 0.0
+            out[a] = np.ascontiguousarray(out[a])
+        return out
+
+    def project(FF, dt, tol, its=600):
+        nonlocal system
+        if resists:
+            system = K.build_matrix(ct, *flags, *mob, h)
+        ports.pressures(FF, P, dt)
+        b = -K.divergence(ct, *FF, h)
+        K.port_rhs(ct, P, *flags, *mob, h, b)
+        hold = P[ct == 2]
+        P[ct != 1] = 0.0
+        K.pcg(*system, b, P, tol, its)
+        P[ct == 2] = hold
+        for a in range(3):
+            K.correct(FF[a], flags[a], mob[a], P, a, h[a])
+
+    # ---- march to a steady (or statistically steady) flow
+    steps = STEPS.get(resolution, STEPS["standard"])
+    drive = [math.sqrt(2 * abs(i.get("p", 0.0)) / rho) for i in ports.items if i["kind"] == "pressure"]
+    p_drive = max([abs(i.get("p", 0.0)) for i in ports.items if i["kind"] in ("pressure", "outlet")] + [0.0])
+    fans = [(i["type"].pressure(i["inputs"], 0.0, i["area"], rho)) for i in ports.items if i["kind"] == "fan" and not i["type"].fixed_speed]
+    p_drive = max([p_drive] + fans)
+    drive += [math.sqrt(2 * max(x, 0.0) / rho) for x in fans]
+    v_ref = max([speed_in if flow_mode == "external" else 0.0] + [float(np.abs(f).max()) for f in F] + drive + [0.05])
+    size = float(max(dmax - dmin))
+    cfl = float(env.get("cfl", 1.8))
+    avg = [np.zeros_like(f) for f in F]
+    p_avg, t_sum = np.zeros(ct.shape), 0.0
+    halves = [[np.zeros(ct.shape), 0.0, {}], [np.zeros(ct.shape), 0.0, {}]]  # pressure, time, port flows
     residuals: List[Dict[str, float]] = []
-    _apply_outer_bcs(u, v, w, p, T, active, bc_mask, flow_mode, flow_axis, flow_speed, t_amb, bc_dir_grid, bc_vel_grid)
+    offs = ((0.0, 0.5, 0.5), (0.5, 0.0, 0.5), (0.5, 0.5, 0.0))
+    # first projection gives a potential-flow start
+    if any(i["kind"] == "flux" for i in ports.items) or flow_mode == "external":
+        project(F, 1.0, 1e-3 * v_ref / h.min())
+    dt = 0.3 * h.min() / v_ref
+    start_avg = int(steps * 0.6)
+    for it in range(1, steps + 1):
+        vmax = max(max(float(np.abs(f).max()) for f in F), 0.15 * v_ref)
+        dt = min(1.5 * dt, cfl * h.min() / vmax, 0.05 * size / v_ref)
+        old = [f.copy() for f in F]
+        E = [K.extrapolate(F[a], known[a], 2) for a in range(3)]
+        Q = E
+        if fans:
+            kicked = [f.copy() for f in F]
+            ports.push(kicked, flags, dt)
+            Q = [K.extrapolate(kicked[a], known[a], 2) for a in range(3)]
+        new = [np.empty_like(f) for f in F]
+        for a in range(3):
+            K.advect(Q[a], flags[a], *E, *offs[a], h, dt, new[a])
+            new[a][flags[a] == 0] = F[a][flags[a] == 0]
+        E = [K.extrapolate(new[a], known[a], 1) for a in range(3)]
+        for a in range(3):
+            K.wall_and_viscous(new[a], E[a], flags[a], wall, *E, a, h, dt, nu, rough)
+        F = new
+        if heat:
+            tc = 0.5 * (T[:, 1:] + T[:, :-1]) - t_amb
+            m = flags[1][:, 1:-1] == 1
+            F[1][:, 1:-1][m] += np.clip(gravity * beta * tc[m] * dt, -0.5 * v_ref - 0.5, 0.5 * v_ref + 0.5)
+        ports.force(F, flags, mob, dt)
+        project(F, dt, (2e-3 if it < start_avg else 4e-4) * v_ref / h.min())
+        if heat and (it % 10 == 0 or it == 1):
+            cc = centres(F)
+            solids(cc, 300)
+            K.solve_fluid_heat(ct, is_solid, *F, HC, TS, T, h, rhocp, kf, t_amb, tport, 12)
+        if it > start_avg:
+            for a in range(3):
+                avg[a] += dt * F[a]
+            p_avg += P * rho
+            t_sum += dt
+            hv = halves[0 if it <= start_avg + (steps - start_avg) // 2 else 1]
+            hv[0] += P * rho
+            hv[1] += dt
+            for n, i in enumerate(ports.items):
+                hv[2][n] = hv[2].get(n, 0.0) + dt * ports.flow(i, F)
+        if it == 1 or it % 5 == 0 or it == steps:
+            du = math.sqrt(sum(float(np.mean((F[a] - old[a]) ** 2)) for a in range(3)))
+            div = float(np.abs(K.divergence(ct, *F, h)).max()) * h.min() / v_ref
+            r = {"iter": float(it), "div": float(f"{div:.3e}"), "du": float(f"{du / v_ref:.3e}")}
+            residuals.append(r)
+            say(6.0 + 80.0 * it / steps, it, r, f"Step {it}/{steps}")
+        if not math.isfinite(vmax) or vmax > 1e4:
+            raise RuntimeError("The flow solution diverged. Try a finer mesh or a lower speed.")
 
-    for it in range(1, n_iters + 1):
-        # Buoyancy body force in fluid when thermal enabled
-        if thermal_on:
-            buoy_mask = active == 1
-            v[buoy_mask] += np.clip(gravity * beta * (T[buoy_mask] - t_amb) * dt * 2.0, -1.5, 1.5)
+    # ---- averaged fields, cleaned to tight mass balance
+    p_out = p_avg / t_sum
+    F = [a / t_sum for a in avg]
+    change = _output_change(halves, ports.items, solid > 0, ct == 1, h, ax_ext,
+                            0.5 * rho * speed_in**2 * frontal_area(solid > 0, tuple(h), flow_axis) if flow_mode == "external" else 0.0)
+    Pkeep = P.copy()
+    P[:] = 0.0
+    b = -K.divergence(ct, *F, h)
+    K.pcg(*system, b, P, 1e-7 * v_ref / h.min(), 2000)
+    for a in range(3):
+        K.correct(F[a], flags[a], mob[a], P, a, h[a])
+    P[:] = Pkeep
 
-        u0[:] = u; v0[:] = v; w0[:] = w; T0[:] = T
-        _advect_3d(u, v, w, u0, v0, w0, T, T0, active, bc_mask, dt, dx, dy, dz, nu, 1 if thermal_on else 0, 0.992)
-        _apply_outer_bcs(u, v, w, p, T, active, bc_mask, flow_mode, flow_axis, flow_speed, t_amb, bc_dir_grid, bc_vel_grid)
-
-        max_div = _compute_div_3d(u, v, w, active, bc_mask, dx, dy, dz, rho, dt, div)
-        for _ in range(sor_iters):
-            _sor_color_3d(p, div, active, bc_mask, idx2, idy2, idz2, omega, 0)
-            _sor_color_3d(p, div, active, bc_mask, idx2, idy2, idz2, omega, 1)
-
-        _project_vel_3d(u, v, w, p, active, bc_mask, dt / rho, dx, dy, dz)
-        _apply_outer_bcs(u, v, w, p, T, active, bc_mask, flow_mode, flow_axis, flow_speed, t_amb, bc_dir_grid, bc_vel_grid)
-
-        max_dt = 0.0
-        if thermal_on:
-            T0[:] = T
-            max_dt = _step_thermal_3d(
-                T, T0, u, v, w, solid_mask, active, bc_mask,
-                vox["mat_k"], vox["mat_uval"], vox["mat_rho_cp"], q_sol,
-                t_amb, kf, heater_temp, 0.65,
-            )
-
-        if it == 1 or it % 5 == 0 or it == n_iters:
-            du = float(np.sqrt(np.mean((u - u0) ** 2 + (v - v0) ** 2 + (w - w0) ** 2)))
-            res_item = {"iter": float(it), "div": round(max_div, 5), "du": round(du, 5), "dT": round(max_dt, 4)}
-            residuals.append(res_item)
-            if progress_cb:
-                pct = 12.0 + 78.0 * (it / n_iters)
-                progress_cb(pct, it, res_item, f"Iter {it}/{n_iters} · div={max_div:.4f} · ΔU={du:.4f}")
-
-    # Shift pressure gauge so outlet/farfield reference = 0 Pa
-    act_fluid = active == 1
-    if np.any(act_fluid):
-        out_sel = (bc_mask == 2) & act_fluid
-        p_ref = float(np.mean(p[out_sel])) if np.any(out_sel) else float(np.median(p[act_fluid]))
-        p[act_fluid] -= p_ref
-    p[~act_fluid] = 0.0
-
-    # Replace NaNs defensively
-    for arr in (u, v, w, p, T):
-        np.nan_to_num(arr, copy=False, nan=0.0, posinf=0.0, neginf=0.0)
-
-    if progress_cb:
-        progress_cb(93.0, n_iters, residuals[-1] if residuals else {}, "Tracing 3D streamlines & computing report...")
-
+    cc = centres(F)
+    say(89.0, steps, residuals[-1], "Balancing heat..." if heat else "Preparing results...")
+    heat_stats = {"sol": 0.0, "to_fluid": 0.0, "rad": 0.0, "out": 0.0, "src": 0.0, "err": None}
+    if heat:
+        for _ in range(12):
+            solids(cc, 600)
+            chg = K.solve_fluid_heat(ct, is_solid, *F, HC, TS, T, h, rhocp, kf, t_amb, tport, 60)
+            if chg < 1e-3:
+                break
+        solids(cc, 1500)
+        area = np.array([h[1] * h[2]] * 2 + [h[0] * h[2]] * 2 + [h[0] * h[1]] * 2)
+        heat_stats["sol"] = float((alpha[..., None] * qf * area).sum())
+        tf_n = np.stack([np.roll(T, 1, 0), np.roll(T, -1, 0), np.roll(T, 1, 1), np.roll(T, -1, 1), np.roll(T, 1, 2), np.roll(T, -1, 2)], -1)
+        heat_stats["to_fluid"] = float((HC * area * (TS - tf_n))[HC > 0].sum())
+        T = np.where(is_solid > 0, Tn, T)
+        expo = HC > 0
+        tm = 0.5 * (TS + t_amb) + 273.15
+        rad = 4 * eps[..., None] * K.SIGMA * tm ** 3 * afac[..., None] * (TS - t_amb) * area
+        heat_stats["rad"] = float(rad[expo].sum())
+        heat_stats["src"] = float(watts.sum())
+        if not fixed.any():
+            tot = heat_stats["sol"] + heat_stats["src"]
+            if tot > 1.0:
+                heat_stats["err"] = 100.0 * abs(tot - heat_stats["to_fluid"] - heat_stats["rad"]) / tot
+    u, v, w = cc
     speed = np.sqrt(u * u + v * v + w * w)
-    v_max = float(np.max(speed[act_fluid])) if np.any(act_fluid) else 0.0
-    v_mean = float(np.mean(speed[act_fluid])) if np.any(act_fluid) else 0.0
-    p_min = float(np.min(p[act_fluid])) if np.any(act_fluid) else 0.0
-    p_max = float(np.max(p[act_fluid])) if np.any(act_fluid) else 0.0
-    t_fluid_avg = float(np.mean(T[act_fluid])) if np.any(act_fluid) else t_amb
-    sol_vox = solid_mask > 0
-    t_solid_avg = float(np.mean(T[sol_vox])) if np.any(sol_vox) else t_amb
-    t_solid_peak = float(np.max(T[sol_vox])) if np.any(sol_vox) else t_amb
 
-    # Inlet/outlet flow integration
-    in_sel = (bc_mask == 1) & act_fluid
-    if flow_mode == "internal" and np.any(in_sel):
-        q_in = float(np.sum(speed[in_sel]) * dy * dz)
-        out_sel = (bc_mask == 2) & act_fluid
-        q_out = float(np.sum(speed[out_sel]) * dy * dz) if np.any(out_sel) else q_in
-        dp_pa = float(np.mean(p[in_sel]) - (np.mean(p[out_sel]) if np.any(out_sel) else 0.0))
+    # ---- flow accounting from face fluxes
+    q_in = q_out = 0.0
+    port_rows = []
+    for i in ports.items:
+        q = ports.flow(i, F)
+        i["q_avg"] = q
+        if i["kind"] in ("flux", "pressure", "outlet"):
+            q_in += max(q, 0.0)
+            q_out += max(-q, 0.0)
+        row = {"part_id": i["part_id"], "name": i["name"], "role": i["role"], "q_m3s": round(abs(q), 6), "q_lpm": round(abs(q) * 60000, 2),
+               "area_m2": round(i["area"], 5)}
+        if i["kind"] in ("fan", "resistance"):
+            if i["type"].fixed_speed:
+                dp = _region_rise(p_out, i, rho, q)
+            elif i["kind"] == "fan":
+                dp = i["type"].pressure(i["inputs"], max(q, 0.0), i["area"], rho)
+            else:
+                dp = -0.5 * rho * i["type"].loss_k(i["inputs"]) * q * abs(q) / i["area"] ** 2
+            row.update(component=i["type"].name, dp_pa=round(dp, 2), air_power_w=round(dp * q, 3))
+            if q < 0:
+                row["note"] = "Flow is backwards through this part."
+        else:
+            row["p_pa"] = round(float(p_out[i["cells"]].mean()) if i["kind"] != "flux" else float(_inlet_pressure(p_out, i)), 2)
+        port_rows.append(row)
+    for a in range(3):  # open domain sides
+        fl, fv = np.moveaxis(flags[a], a, 0), np.moveaxis(F[a], a, 0)
+        ar = h.prod() / h[a]
+        for end, sg in ((0, 1), (-1, -1)):
+            m = fl[end] == 2
+            q_in += float(np.maximum(sg * fv[end][m], 0).sum() * ar)
+            q_out += float(np.maximum(-sg * fv[end][m], 0).sum() * ar)
+            if flow_mode == "external" and a == ax_ext:
+                q_in += float(np.maximum(sg * fv[end][fl[end] == 0], 0).sum() * ar)
+    mass_err = 100.0 * abs(q_in - q_out) / q_in if q_in > 1e-12 else None
+
+    act = active == 1
+    inner = ct == 1
+    p_show = np.where(act, p_out, 0.0)
+    for i in ports.items:
+        if i["kind"] == "flux":
+            p_show[i["cells"]] = _inlet_pressure(p_out, i)
+    v_max, v_mean = float(speed[act].max()), float(speed[act].mean())
+    p_min, p_max = float(p_show[act].min()), float(p_show[act].max())
+    if flow_mode == "internal":
+        pin = [r["p_pa"] for r in port_rows if r["role"] == "inlet"]
+        pout = [r["p_pa"] for r in port_rows if r["role"] == "outlet"]
+        dp = (np.mean(pin) - np.mean(pout)) if pin and pout else p_max - p_min
     else:
-        a_cross = (dmax[1] - dmin[1]) * (dmax[2] - dmin[2]) if flow_axis in ("+x", "-x") else (dmax[0] - dmin[0]) * (dmax[1] - dmin[1])
-        q_in = float(flow_speed * a_cross)
-        q_out = q_in
-        dp_pa = max(0.0, p_max - p_min)
+        dp = p_max - p_min
 
-    streamlines = trace_3d_streamlines(
-        u, v, w, T, active, bc_mask, dmin, dx, dy, dz,
-        flow_mode=flow_mode, flow_axis=flow_axis,
-        n_lines=84, max_steps=95,
-    )
+    fx, fy, fz = _pressure_force(solid > 0, inner, p_show, h)
+    say(94.0, steps, residuals[-1], "Tracing streamlines and writing the report...")
+    fields32 = {k: a.astype(np.float32) for k, a in (("u", u), ("v", v), ("w", w), ("p", p_show), ("T", T), ("speed", speed))}
+    streamlines = trace_3d_streamlines(u, v, w, T, active, vox["bc_mask"], dmin, *h, flow_mode=flow_mode, flow_axis=flow_axis)
+    parts = _part_results(proj, registry, part_grid, bpg, T, TS if heat else None, HC if heat else None, p_show, inner, qf, vox, h, t_amb, flow_mode, solid)
 
-    part_results, solar_w, cond_w, fx, fy, fz = _compute_part_telemetry(
-        proj, registry, part_grid, bc_part_grid, T, p, q_sol, dx, dy, dz, t_amb,
-    )
-
-    field_stats = {
-        "solar_irradiance_wm2": i_dni,
-        "char_length_m": max(proj["size_m"]) if flow_mode == "external" else min(proj["size_m"][1], proj["size_m"][2]),
-        "v_max": v_max,
-        "v_mean": v_mean,
-        "p_min": p_min,
-        "p_max": p_max,
-        "delta_p_pa": dp_pa,
-        "q_in_m3s": q_in,
-        "q_out_m3s": q_out,
-        "force_x_n": fx,
-        "force_y_n": fy,
-        "force_z_n": fz,
-        "frontal_area_m2": proj["size_m"][1] * proj["size_m"][2],
-        "t_fluid_avg": t_fluid_avg,
-        "t_solid_avg": t_solid_avg,
-        "t_solid_peak": t_solid_peak,
-        "solar_absorbed_w": solar_w,
-        "conductive_load_w": cond_w,
+    sol_vox = solid > 0
+    pipe_d = None
+    if flow_mode == "internal":
+        a_in = [i["a_vox"] for i in ports.items if i["role"] in ("inlet", "fan")]
+        pipe_d = 2.0 * math.sqrt(max(a_in) / math.pi) if a_in else None
+    stats = {
+        "solar_irradiance_wm2": dni,
+        "char_length_m": pipe_d or max(proj["size_m"]),
+        "v_ref": q_in / max(a_in) if flow_mode == "internal" and a_in and q_in > 0 else None,
+        "v_max": v_max, "v_mean": v_mean, "p_min": p_min, "p_max": p_max, "delta_p_pa": float(dp),
+        "q_in_m3s": q_in, "q_out_m3s": q_out, "mass_err_pct": mass_err, "change_pct": change, "p_drive": p_drive,
+        "force_x_n": fx, "force_y_n": fy, "force_z_n": fz,
+        "frontal_area_m2": frontal_area(sol_vox, tuple(h), flow_axis),
+        "t_fluid_avg": float(T[inner].mean()) if inner.any() else t_amb,
+        "t_solid_avg": float(T[sol_vox].mean()) if sol_vox.any() else t_amb,
+        "t_solid_peak": max([r["t_peak_c"] for r in parts if r["role"] in ("solid", "heater")] + [t_amb]) if heat else t_amb,
+        "solar_absorbed_w": heat_stats["sol"], "heat_to_fluid_w": heat_stats["to_fluid"], "heat_radiated_w": heat_stats["rad"],
+        "heat_err_pct": heat_stats["err"],
     }
-
+    checks = check_flow(stats, rho, v_ref)
+    if heat_stats["err"] is not None and heat_stats["err"] > 3.0:
+        checks.append({"level": "warning", "message": f"Heat in and heat out differ by {heat_stats['err']:.1f}%."})
+    for i in ports.items:
+        if i["across"] < 4:
+            checks.append({"level": "warning", "message": f"{i['name']} is only {i['across']} cell(s) wide on this grid. Use a finer mesh for reliable flow through it."})
+    if flow_mode == "internal":
+        edge = np.zeros(ct.shape, bool)
+        edge[0] = edge[-1] = edge[:, 0] = edge[:, -1] = True
+        edge[:, :, 0] = edge[:, :, -1] = True
+        if (inner & edge).any():
+            checks.append({"level": "warning", "message": "The fluid region reaches the outside. The pipe or cavity may have a gap, or a port may be missing."})
+    if fluid["key"] == "water" and 101325.0 + p_min < float(fluid["p_vap"]):
+        checks.append({"level": "warning", "message": "Pressure falls below the vapour pressure: the water would boil (cavitate) there, which this solver does not model."})
     comps = build_engineering_computations(
-        proj, engine="cfd3d", flow_mode=flow_mode, fluid=fluid, env=env,
-        grid_shape=(nx, ny, nz), field_stats=field_stats, part_results=part_results,
+        proj, engine="cfd3d", flow_mode=flow_mode, fluid=fluid, env=env, grid_shape=(nx, ny, nz),
+        field_stats=stats, part_results=parts, port_results=port_rows, checks=checks, flow_axis=flow_axis,
     )
-
     return {
-        "fields": {
-            "u": u, "v": v, "w": w, "p": p, "T": T, "speed": speed,
-            "active": active, "solid_mask": solid_mask, "part_grid": part_grid,
-            "dmin": dmin, "dmax": dmax, "dx": dx, "dy": dy, "dz": dz,
-        },
+        "fields": {**fields32, "active": active, "solid_mask": solid, "part_grid": part_grid,
+                   "dmin": dmin, "dmax": dmax, "dx": h[0], "dy": h[1], "dz": h[2]},
         "ranges": {
             "speed": [0.0, round(max(0.1, v_max), 3)],
             "pressure": [round(p_min, 2), round(max(p_min + 0.1, p_max), 2)],
-            "temperature": [round(float(np.min(T)), 2), round(max(float(np.min(T)) + 0.5, float(np.max(T))), 2)],
+            "temperature": [round(float(T[active >= 0].min()), 2), round(max(float(T[active >= 0].min()) + 0.5, float(T.max())), 2)],
         },
-        "streamlines": streamlines,
-        "residuals": residuals,
-        "computations": comps,
+        "streamlines": streamlines, "residuals": residuals, "computations": comps, "checks": checks,
         "logs": [
-            f"Built-in 3D Coupled NS + CHT finished in {n_iters} iterations on {nx}×{ny}×{nz} grid.",
-            f"Active fluid cells: {int(np.sum(act_fluid)):,} | Solid cells: {int(np.sum(sol_vox)):,}",
-            f"Peak speed: {v_max:.3f} m/s | Pressure span: {p_min:.1f} .. {p_max:.1f} Pa",
-            f"Peak solid temp: {t_solid_peak:.1f} °C | Solar DNI: {i_dni:.0f} W/m²",
-        ],
+            f"Built-in 3D solver: {steps} steps on a {nx}×{ny}×{nz} grid ({int(inner.sum()):,} fluid cells).",
+            f"Mass balance error: {mass_err:.4f}%" if mass_err is not None else "No through-flow to balance.",
+            f"Peak speed {v_max:.3f} m/s | Pressure {p_min:.1f} to {p_max:.1f} Pa",
+        ] + [f"[{c['level']}] {c['message']}" for c in checks],
     }
 
 
+def _output_change(halves, items, solid, fluid, h, ax, drag_scale) -> float:
+    """Largest change in port flow, inlet pressure or drag between two averaging periods, %."""
+    out = [0.0]
+    if drag_scale > 0:
+        d = [_pressure_force(solid, fluid, x[0] / x[1], h)[ax] for x in halves]
+        out.append(abs(d[1] - d[0]) / max(abs(d[0] + d[1]) / 2, 0.1 * drag_scale))
+    for n, i in enumerate(items):
+        q = [x[2][n] / x[1] for x in halves]
+        out.append(abs(q[1] - q[0]) / max(abs(q[0] + q[1]) / 2, 1e-9))
+        if i["kind"] == "flux":
+            pr = [_inlet_pressure(x[0] / x[1], i) for x in halves]
+            out.append(abs(pr[1] - pr[0]) / max(abs(pr[0] + pr[1]) / 2, 1e-6))
+    return 100.0 * max(out)
+
+
+def _inlet_pressure(p: np.ndarray, it: Dict[str, Any]) -> float:
+    m = np.moveaxis(p, it["ax"], 0)
+    o = it["open"][1:-1]
+    return float((m[1:] if it["sg"] > 0 else m[:-1])[o].mean())
+
+
+def _region_rise(p: np.ndarray, it: Dict[str, Any], rho: float, q: float) -> float:
+    """Static pressure just downstream minus just upstream of a fixed-speed fan."""
+    c, m = np.moveaxis(it["cells"], it["ax"], 0), np.moveaxis(p, it["ax"], 0)
+    ls = np.flatnonzero(c.any(axis=(1, 2)))
+    lo, hi = max(ls[0] - 1, 0), min(ls[-1] + 1, c.shape[0] - 1)
+    return float(it["sg"] * (m[hi][c[ls[-1]]].mean() - m[lo][c[ls[0]]].mean()))
+
+
+def _pressure_force(solid: np.ndarray, fluid: np.ndarray, p: np.ndarray, h: np.ndarray) -> Tuple[float, float, float]:
+    out = []
+    for a in range(3):
+        s, f, q = (np.moveaxis(x, a, 0) for x in (solid, fluid, p))
+        tot = (q[:-1] * (f[:-1] & s[1:])).sum() - (q[1:] * (s[:-1] & f[1:])).sum()
+        out.append(float(tot * h.prod() / h[a]))
+    return out[0], out[1], out[2]
+
+
+def _part_results(proj, registry, part_grid, bpg, T, TS, HC, p, fluid, qf, vox, h, t_amb, flow_mode, solid) -> List[Dict[str, Any]]:
+    mats = registry.get_by_id_map()
+    area = np.array([h[1] * h[2]] * 2 + [h[0] * h[2]] * 2 + [h[0] * h[1]] * 2)
+    near_n, near_p = np.zeros(p.shape), np.zeros(p.shape)
+    for a in range(3):
+        for sh in (1, -1):
+            f = np.roll(fluid, sh, a)
+            near_n += f
+            near_p += np.where(f, np.roll(p, sh, a), 0.0)
+    rows = []
+    for idx, part in enumerate(proj["parts"]):
+        mat = mats.get(part["material_key"]) or registry.get("concrete")
+        s = part_grid == idx
+        port = bpg == idx
+        t_avg = t_peak = t_amb
+        p_avg = q_w = q_flux = 0.0
+        if s.any():
+            t_avg = float(T[s].mean())
+            t_peak = float(T[s].max())
+            if TS is not None and (HC[s] > 0).any():
+                t_peak = max(t_peak, float(TS[s][HC[s] > 0].max()))
+            n = near_n[s].sum()
+            p_avg = float(near_p[s].sum() / n) if n else 0.0
+            q_w = float((qf[s] * area).sum() * mat["absorb"])
+            q_flux = q_w / part["area_m2"] if part["area_m2"] else 0.0
+        elif port.any():
+            t_avg = float(T[port].mean())
+            t_peak = float(T[port].max())
+            p_avg = float(p[port].mean())
+        rows.append({
+            "part_id": part["part_id"], "name": part["name"], "role": part["role"],
+            "material_key": mat["key"], "material_name": mat["name"], "category": mat["category"],
+            "k": mat["k"], "absorb": mat["absorb"], "u_val": mat["u_val"], "rho": mat["rho"], "volume_m3": part["volume_m3"],
+            "t_avg_c": round(t_avg, 2), "t_peak_c": round(t_peak, 2), "p_avg_pa": round(p_avg, 2),
+            "solar_w": round(q_w, 1), "solar_flux_wm2": round(q_flux, 1),
+        })
+    return rows
+
+
 def warmup_numba_jit() -> None:
-    """Trigger tiny JIT compilation on server startup so the first user run starts instantaneously."""
+    """Compile the kernels once at start-up (cached on disk afterwards)."""
     n = 6
-    s = np.zeros((n, n, n), dtype=np.int8); s[2, 2, 2] = 1
-    a = np.ones((n, n, n), dtype=np.int8); a[2, 2, 2] = 0
-    bc = np.zeros((n, n, n), dtype=np.int8)
-    f = np.zeros((n, n, n), dtype=np.float32)
-    f1 = np.ones((n, n, n), dtype=np.float32)
-    _compute_3d_solar_flux(s, f1, f1, -0.2, 0.9, 0.1, 500.0, 0.5, 0.5, 0.5, f)
-    _advect_3d(f, f, f, f, f, f, f, f, a, bc, 0.05, 0.5, 0.5, 0.5, 1e-5, 1, 0.99)
-    _compute_div_3d(f, f, f, a, bc, 0.5, 0.5, 0.5, 1.2, 0.05, f)
-    _sor_color_3d(f, f, a, bc, 4.0, 4.0, 4.0, 1.4, 0)
-    _project_vel_3d(f, f, f, f, a, bc, 0.04, 0.5, 0.5, 0.5)
-    _step_thermal_3d(f, f, f, f, f, s, a, bc, f1, f1, f1 * 1e6, f, 25.0, 0.026, 70.0, 0.2)
+    h = np.array([0.1, 0.1, 0.1])
+    ct = np.ones((n, n, n), np.int8)
+    ct[2, 2, 2] = 0
+    fl = [_faces(ct, a) for a in range(3)]
+    fl[0][-1] = 2
+    F = [np.zeros(f.shape) for f in fl]
+    P = np.zeros(ct.shape)
+    mob = [np.ones(f.shape) for f in fl]
+    system = K.build_matrix(ct, *fl, *mob, h)
+    K.pcg(*system, P + 1.0, P, 1e-3, 5)
+    K.port_rhs(ct, P, *fl, *mob, h, P.copy())
+    K.divergence(ct, *F, h)
+    out = np.zeros_like(F[0])
+    E = K.extrapolate(F[0], fl[0] != 0, 1)
+    K.advect(E, fl[0], *F, 0.0, 0.5, 0.5, h, 0.01, out)
+    K.wall_and_viscous(out, E, fl[0], ct == 0, *F, 0, h, 0.01, 1e-5, 1e-4)
+    K.correct(out, fl[0], mob[0], P, 0, 0.1)

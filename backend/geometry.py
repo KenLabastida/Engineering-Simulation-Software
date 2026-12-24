@@ -4,17 +4,20 @@ from __future__ import annotations
 
 import json
 import math
-import shutil
+import re
 import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 import trimesh
-from numba import njit
+from scipy import ndimage
 from trimesh.transformations import rotation_matrix
 
+from backend.framework.components import resolve_component
+from backend.framework.drivers import resolve_driver
 from backend.materials import MaterialRegistry
+from backend.solver_core3d import voxelize_mesh
 
 DATA_DIR = Path(__file__).resolve().parent.parent / "data"
 SAMPLES_DIR = DATA_DIR / "samples"
@@ -28,259 +31,15 @@ UNIT_SCALES: Dict[str, float] = {
     "in": 0.0254,
 }
 
-VALID_ROLES = ("solid", "cutout", "inlet", "outlet", "fan", "heater")
-
-
-# =============================================================================
-# NUMBA-JIT 3D TRIANGLE-TO-VOXEL & PARITY-FILL ENGINE
-# =============================================================================
-@njit
-def _point_triangle_dist_sq(
-    px: float, py: float, pz: float,
-    ax: float, ay: float, az: float,
-    bx: float, by: float, bz: float,
-    cx: float, cy: float, cz: float,
-) -> float:
-    """Exact squared Euclidean distance from point P to triangle ABC (Ericson, RTCD)."""
-    abx = bx - ax; aby = by - ay; abz = bz - az
-    acx = cx - ax; acy = cy - ay; acz = cz - az
-    apx = px - ax; apy = py - ay; apz = pz - az
-    d1 = abx * apx + aby * apy + abz * apz
-    d2 = acx * apx + acy * apy + acz * apz
-    if d1 <= 0.0 and d2 <= 0.0:
-        return apx * apx + apy * apy + apz * apz
-
-    bpx = px - bx; bpy = py - by; bpz = pz - bz
-    d3 = abx * bpx + aby * bpy + abz * bpz
-    d4 = acx * bpx + acy * bpy + acz * bpz
-    if d3 >= 0.0 and d4 <= d3:
-        return bpx * bpx + bpy * bpy + bpz * bpz
-
-    vc = d1 * d4 - d3 * d2
-    if vc <= 0.0 and d1 >= 0.0 and d3 <= 0.0:
-        v = d1 / (d1 - d3 + 1e-30)
-        dx = apx - v * abx; dy = apy - v * aby; dz = apz - v * abz
-        return dx * dx + dy * dy + dz * dz
-
-    cpx = px - cx; cpy = py - cy; cpz = pz - cz
-    d5 = abx * cpx + aby * cpy + abz * cpz
-    d6 = acx * cpx + acy * cpy + acz * cpz
-    if d6 >= 0.0 and d5 <= d6:
-        return cpx * cpx + cpy * cpy + cpz * cpz
-
-    vb = d5 * d2 - d1 * d6
-    if vb <= 0.0 and d2 >= 0.0 and d6 <= 0.0:
-        w = d2 / (d2 - d6 + 1e-30)
-        dx = apx - w * acx; dy = apy - w * acy; dz = apz - w * acz
-        return dx * dx + dy * dy + dz * dz
-
-    va = d3 * d6 - d5 * d4
-    if va <= 0.0 and (d4 - d3) >= 0.0 and (d5 - d6) >= 0.0:
-        w = (d4 - d3) / ((d4 - d3) + (d5 - d6) + 1e-30)
-        dx = (px - bx) - w * (cx - bx)
-        dy = (py - by) - w * (cy - by)
-        dz = (pz - bz) - w * (cz - bz)
-        return dx * dx + dy * dy + dz * dz
-
-    denom = 1.0 / (va + vb + vc + 1e-30)
-    v = vb * denom
-    w = vc * denom
-    dx = px - (ax + abx * v + acx * w)
-    dy = py - (ay + aby * v + acy * w)
-    dz = pz - (az + abz * v + acz * w)
-    return dx * dx + dy * dy + dz * dz
-
-
-@njit
-def _rasterize_triangles_surface(
-    verts: np.ndarray,
-    faces: np.ndarray,
-    dom_min_x: float, dom_min_y: float, dom_min_z: float,
-    dx: float, dy: float, dz: float,
-    nx: int, ny: int, nz: int,
-    shell_radius: float,
-    part_idx: int,
-    out_part: np.ndarray,
-) -> None:
-    """Rasterize triangle surface shell onto 3D grid (watertight for thin roofs & pipe walls)."""
-    r_sq = shell_radius * shell_radius
-    n_f = faces.shape[0]
-    for fi in range(n_f):
-        i0 = faces[fi, 0]
-        i1 = faces[fi, 1]
-        i2 = faces[fi, 2]
-        ax = verts[i0, 0]; ay = verts[i0, 1]; az = verts[i0, 2]
-        bx = verts[i1, 0]; by = verts[i1, 1]; bz = verts[i1, 2]
-        cx = verts[i2, 0]; cy = verts[i2, 1]; cz = verts[i2, 2]
-
-        min_x = min(ax, min(bx, cx)) - shell_radius
-        max_x = max(ax, max(bx, cx)) + shell_radius
-        min_y = min(ay, min(by, cy)) - shell_radius
-        max_y = max(ay, max(by, cy)) + shell_radius
-        min_z = min(az, min(bz, cz)) - shell_radius
-        max_z = max(az, max(bz, cz)) + shell_radius
-
-        ix0 = max(0, int(math.floor((min_x - dom_min_x) / dx)))
-        ix1 = min(nx - 1, int(math.ceil((max_x - dom_min_x) / dx)))
-        iy0 = max(0, int(math.floor((min_y - dom_min_y) / dy)))
-        iy1 = min(ny - 1, int(math.ceil((max_y - dom_min_y) / dy)))
-        iz0 = max(0, int(math.floor((min_z - dom_min_z) / dz)))
-        iz1 = min(nz - 1, int(math.ceil((max_z - dom_min_z) / dz)))
-
-        for ix in range(ix0, ix1 + 1):
-            px = dom_min_x + (ix + 0.5) * dx
-            for iy in range(iy0, iy1 + 1):
-                py = dom_min_y + (iy + 0.5) * dy
-                for iz in range(iz0, iz1 + 1):
-                    pz = dom_min_z + (iz + 0.5) * dz
-                    d2 = _point_triangle_dist_sq(px, py, pz, ax, ay, az, bx, by, bz, cx, cy, cz)
-                    if d2 <= r_sq:
-                        out_part[ix, iy, iz] = part_idx
-
-
-@njit
-def _fill_watertight_parity_x(
-    verts: np.ndarray,
-    faces: np.ndarray,
-    dom_min_x: float, dom_min_y: float, dom_min_z: float,
-    dx: float, dy: float, dz: float,
-    nx: int, ny: int, nz: int,
-    part_idx: int,
-    out_part: np.ndarray,
-) -> None:
-    """Fill interior voxels of a closed watertight mesh using +X ray odd-even parity."""
-    n_f = faces.shape[0]
-    # Allocate crossing parity array on (ny, nz) -> flip counts along X
-    # Using a simple fixed-bucket approach per triangle projection in YZ
-    # For reliability and speed on arbitrary grids, store parity toggle array (nx+1, ny, nz)
-    diff = np.zeros((nx + 1, ny, nz), dtype=np.int8)
-    for fi in range(n_f):
-        i0 = faces[fi, 0]
-        i1 = faces[fi, 1]
-        i2 = faces[fi, 2]
-        ay = verts[i0, 1]; az = verts[i0, 2]; ax = verts[i0, 0]
-        by = verts[i1, 1]; bz = verts[i1, 2]; bx = verts[i1, 0]
-        cy = verts[i2, 1]; cz = verts[i2, 2]; cx = verts[i2, 0]
-
-        det = (by - cy) * (az - cz) + (cz - bz) * (ay - cy)
-        if abs(det) < 1e-12:
-            continue
-        inv_det = 1.0 / det
-
-        min_y = min(ay, min(by, cy))
-        max_y = max(ay, max(by, cy))
-        min_z = min(az, min(bz, cz))
-        max_z = max(az, max(bz, cz))
-        iy0 = max(0, int(math.floor((min_y - dom_min_y) / dy)))
-        iy1 = min(ny - 1, int(math.ceil((max_y - dom_min_y) / dy)))
-        iz0 = max(0, int(math.floor((min_z - dom_min_z) / dz)))
-        iz1 = min(nz - 1, int(math.ceil((max_z - dom_min_z) / dz)))
-
-        for iy in range(iy0, iy1 + 1):
-            # Slight deterministic jitter prevents edge/vertex double-counting
-            py = dom_min_y + (iy + 0.50037) * dy
-            for iz in range(iz0, iz1 + 1):
-                pz = dom_min_z + (iz + 0.50071) * dz
-                u = ((by - cy) * (pz - cz) + (cz - bz) * (py - cy)) * inv_det
-                v = ((cy - ay) * (pz - cz) + (az - cz) * (py - cy)) * inv_det
-                w = 1.0 - u - v
-                if u >= 0.0 and v >= 0.0 and w >= 0.0:
-                    xhit = u * ax + v * bx + w * cx
-                    ix = int(math.ceil((xhit - dom_min_x) / dx - 0.5))
-                    if ix < 0:
-                        ix = 0
-                    if ix <= nx:
-                        diff[ix, iy, iz] ^= 1
-
-    for iy in range(ny):
-        for iz in range(nz):
-            inside = 0
-            for ix in range(nx):
-                inside ^= diff[ix, iy, iz]
-                if inside != 0:
-                    out_part[ix, iy, iz] = part_idx
-
-
-@njit
-def _fill_box_mask(
-    dom_min_x: float, dom_min_y: float, dom_min_z: float,
-    dx: float, dy: float, dz: float,
-    nx: int, ny: int, nz: int,
-    bmin_x: float, bmin_y: float, bmin_z: float,
-    bmax_x: float, bmax_y: float, bmax_z: float,
-    val: int,
-    arr: np.ndarray,
-) -> None:
-    ix0 = max(0, int(math.floor((bmin_x - dom_min_x) / dx)))
-    ix1 = min(nx - 1, int(math.ceil((bmax_x - dom_min_x) / dx)))
-    iy0 = max(0, int(math.floor((bmin_y - dom_min_y) / dy)))
-    iy1 = min(ny - 1, int(math.ceil((bmax_y - dom_min_y) / dy)))
-    iz0 = max(0, int(math.floor((bmin_z - dom_min_z) / dz)))
-    iz1 = min(nz - 1, int(math.ceil((bmax_z - dom_min_z) / dz)))
-    for ix in range(ix0, ix1 + 1):
-        px = dom_min_x + (ix + 0.5) * dx
-        if px < bmin_x - 0.5 * dx or px > bmax_x + 0.5 * dx:
-            continue
-        for iy in range(iy0, iy1 + 1):
-            py = dom_min_y + (iy + 0.5) * dy
-            if py < bmin_y - 0.5 * dy or py > bmax_y + 0.5 * dy:
-                continue
-            for iz in range(iz0, iz1 + 1):
-                pz = dom_min_z + (iz + 0.5) * dz
-                if pz < bmin_z - 0.5 * dz or pz > bmax_z + 0.5 * dz:
-                    continue
-                arr[ix, iy, iz] = val
-
-
-@njit
-def _flood_fill_internal(solid_mask: np.ndarray, bc_mask: np.ndarray) -> np.ndarray:
-    """BFS from inlet/outlet fluid voxels to isolate internal pipe/room cavity."""
-    nx, ny, nz = solid_mask.shape
-    reachable = np.zeros((nx, ny, nz), dtype=np.int8)
-    cap = nx * ny * nz
-    qx = np.empty(cap, dtype=np.int32)
-    qy = np.empty(cap, dtype=np.int32)
-    qz = np.empty(cap, dtype=np.int32)
-    head = 0
-    tail = 0
-
-    for ix in range(nx):
-        for iy in range(ny):
-            for iz in range(nz):
-                if solid_mask[ix, iy, iz] == 0 and (bc_mask[ix, iy, iz] == 1 or bc_mask[ix, iy, iz] == 2):
-                    reachable[ix, iy, iz] = 1
-                    qx[tail] = ix; qy[tail] = iy; qz[tail] = iz
-                    tail += 1
-
-    if tail == 0:
-        # Fallback: mark everything reachable so simulation doesn't freeze empty
-        reachable[:] = 1
-        return reachable
-
-    while head < tail:
-        cx = qx[head]; cy = qy[head]; cz = qz[head]
-        head += 1
-        # 6-connected neighbors
-        if cx > 0 and solid_mask[cx - 1, cy, cz] == 0 and reachable[cx - 1, cy, cz] == 0:
-            reachable[cx - 1, cy, cz] = 1; qx[tail] = cx - 1; qy[tail] = cy; qz[tail] = cz; tail += 1
-        if cx + 1 < nx and solid_mask[cx + 1, cy, cz] == 0 and reachable[cx + 1, cy, cz] == 0:
-            reachable[cx + 1, cy, cz] = 1; qx[tail] = cx + 1; qy[tail] = cy; qz[tail] = cz; tail += 1
-        if cy > 0 and solid_mask[cx, cy - 1, cz] == 0 and reachable[cx, cy - 1, cz] == 0:
-            reachable[cx, cy - 1, cz] = 1; qx[tail] = cx; qy[tail] = cy - 1; qz[tail] = cz; tail += 1
-        if cy + 1 < ny and solid_mask[cx, cy + 1, cz] == 0 and reachable[cx, cy + 1, cz] == 0:
-            reachable[cx, cy + 1, cz] = 1; qx[tail] = cx; qy[tail] = cy + 1; qz[tail] = cz; tail += 1
-        if cz > 0 and solid_mask[cx, cy, cz - 1] == 0 and reachable[cx, cy, cz - 1] == 0:
-            reachable[cx, cy, cz - 1] = 1; qx[tail] = cx; qy[tail] = cy; qz[tail] = cz - 1; tail += 1
-        if cz + 1 < nz and solid_mask[cx, cy, cz + 1] == 0 and reachable[cx, cy, cz + 1] == 0:
-            reachable[cx, cy, cz + 1] = 1; qx[tail] = cx; qy[tail] = cy; qz[tail] = cz + 1; tail += 1
-
-    return reachable
+VALID_ROLES = ("solid", "cutout", "inlet", "outlet", "fan", "resistance", "heater")
 
 
 # =============================================================================
 # PROJECT STORAGE & CAD HELPERS
 # =============================================================================
 def project_dir(project_id: str) -> Path:
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", project_id or ""):
+        raise FileNotFoundError(f"Project {project_id!r} not found")
     return RUNS_DIR / project_id
 
 
@@ -343,7 +102,7 @@ def _compute_part_metadata(
         vol = area * 0.02
 
     default_bc: Dict[str, Any] = {
-        "velocity_ms": 2.5 if role in ("inlet", "fan") else 0.0,
+        "velocity_ms": 2.5 if role == "fan" else 0.0,  # 0 on an inlet = use the general flow speed
         "pressure_pa": 0.0,
         "temp_c": 75.0 if role == "heater" else 28.0,
         "heat_w": 500.0 if role == "heater" else 0.0,
@@ -396,6 +155,8 @@ def _rebuild_scene_and_cache(
             rgba = [239, 68, 68, 150]
         elif role == "fan":
             rgba = [16, 185, 129, 190]
+        elif role == "resistance":
+            rgba = [168, 85, 247, 150]
         elif role == "heater":
             rgba = [249, 115, 22, 230]
         elif mat["behavior"] == "glazing":
@@ -427,6 +188,8 @@ def _rebuild_scene_and_cache(
     else:
         gmin, gmax, gsize = [-1.0, 0.0, -1.0], [1.0, 1.0, 1.0], [2.0, 1.0, 2.0]
 
+    if not meshes:  # keep an emptied project loadable
+        scene.add_geometry(trimesh.creation.box(extents=[1e-3] * 3), node_name="_empty", geom_name="_empty")
     scene.export(str(pdir / "model_normalized.glb"))
     np.savez(str(pdir / "parts_mesh.npz"), **npz_data)
     return gmin, gmax, gsize
@@ -632,6 +395,7 @@ def add_primitive_part(project_id: str, spec: Dict[str, Any], registry: Material
         "rot_y_deg": float(spec.get("rot_y_deg", 0.0)),
     }
     meta = _compute_part_metadata(next_idx, name, m, mat_key, registry, override_mat=mat_key, override_role=role, primitive_spec=prim_spec, bc_params=spec.get("bc"))
+    _check_behaviour(meta)
     proj["parts"].append(meta)
     meshes.append(m)
 
@@ -639,6 +403,14 @@ def add_primitive_part(project_id: str, spec: Dict[str, Any], registry: Material
     proj["bbox_min"], proj["bbox_max"], proj["size_m"] = gmin, gmax, gsize
     save_project(proj)
     return proj
+
+
+def _check_behaviour(part: Dict[str, Any]) -> None:
+    """Reject unusable driver or component settings when they are entered, not at run time."""
+    if part["role"] in ("fan", "resistance"):
+        resolve_component(part)
+    elif part["role"] in ("inlet", "outlet", "heater"):
+        resolve_driver(part, 1.0, 1.0, 9.81)
 
 
 def update_part(project_id: str, part_id: str, patch: Dict[str, Any], registry: MaterialRegistry) -> Dict[str, Any]:
@@ -656,10 +428,12 @@ def update_part(project_id: str, part_id: str, patch: Dict[str, Any], registry: 
         if "material_key" in patch and patch["material_key"]:
             p["material_key"] = str(patch["material_key"])
             p["auto_classified"] = False
-        if "role" in patch and patch["role"] in VALID_ROLES:
+        if "role" in patch and patch["role"] in VALID_ROLES and patch["role"] != p["role"]:
             p["role"] = patch["role"]
+            p["bc"] = {k: v for k, v in p.get("bc", {}).items() if k not in ("driver", "component")}
         if "bc" in patch and isinstance(patch["bc"], dict):
             p["bc"] = {**p.get("bc", {}), **patch["bc"]}
+            _check_behaviour(p)
         if "primitive" in patch and isinstance(patch["primitive"], dict) and p.get("primitive"):
             new_prim = {**p["primitive"], **patch["primitive"]}
             m_new = _build_primitive_mesh(new_prim)
@@ -705,7 +479,7 @@ def export_solid_stl(project_id: str, out_path: Path) -> None:
     meshes_map = load_part_meshes(project_id)
     solid_list = []
     for p in proj["parts"]:
-        if p["role"] in ("cutout", "inlet", "outlet", "fan"):
+        if p["role"] in ("cutout", "inlet", "outlet", "fan", "resistance"):
             continue
         v, f = meshes_map[p["part_id"]]
         if len(f) > 0:
@@ -996,6 +770,7 @@ def compute_domain_bounds(
     proj: Dict[str, Any],
     flow_mode: str = "external",
     flow_axis: str = "+x",
+    calm: bool = False,
 ) -> Tuple[np.ndarray, np.ndarray]:
     bmin = np.asarray(proj["bbox_min"], dtype=np.float64)
     bmax = np.asarray(proj["bbox_max"], dtype=np.float64)
@@ -1007,30 +782,85 @@ def compute_domain_bounds(
         dmax = bmax + pad
         return dmin, dmax
 
-    # External wind tunnel domain: generous upstream, downstream wake, sides, and headroom
-    dmin = bmin.copy()
-    dmax = bmax.copy()
-    pad_lat = 0.85 * max(size[0], size[2])
-    pad_top = 1.05 * size[1]
-    if flow_axis.startswith("+x"):
-        dmin[0] -= 0.75 * size[0]
-        dmax[0] += 1.65 * size[0]
-        dmin[2] -= pad_lat * 0.65
-        dmax[2] += pad_lat * 0.65
-    elif flow_axis.startswith("-x"):
-        dmin[0] -= 1.65 * size[0]
-        dmax[0] += 0.75 * size[0]
-        dmin[2] -= pad_lat * 0.65
-        dmax[2] += pad_lat * 0.65
-    else:
-        dmin[0] -= pad_lat * 0.65
-        dmax[0] += pad_lat * 0.65
-        dmin[2] -= 0.85 * size[2]
-        dmax[2] += 1.50 * size[2]
-    # Keep ground plane at model base
-    dmin[1] = max(bmin[1], 0.0) if bmin[1] >= 0.0 else bmin[1]
-    dmax[1] += pad_top
+    # Open-air domain. The ground is y = 0 (imports are placed on it), so raised parts stay raised.
+    ax = 0 if flow_axis.endswith("x") else 2
+    side = 2 - ax
+    top = max(bmax[1], 0.05)
+    lc = max(min(top, size[side]), 0.35 * max(top, size[side]), 0.15 * size[ax])  # wake scale
+    dmin, dmax = bmin.copy(), bmax.copy()
+    up, down, wide, high = (1.0, 1.0, 0.5, 0.5) if calm else (1.8, 4.0, 1.6, 1.8)  # no wind: no wake to resolve
+    up, down = up * lc, down * lc
+    if flow_axis.startswith("-"):
+        up, down = down, up
+    dmin[ax] -= up
+    dmax[ax] += down
+    dmin[side] -= wide * lc
+    dmax[side] += wide * lc
+    dmin[1] = min(bmin[1], 0.0)
+    dmax[1] += high * lc
     return dmin, dmax
+
+
+CELL_BUDGET: Dict[str, int] = {"draft": 45_000, "standard": 120_000, "fine": 260_000}
+
+
+def grid_shape(dmin: np.ndarray, dmax: np.ndarray, resolution: str, flow_mode: str = "external") -> Tuple[int, int, int]:
+    """Cell counts for near-cubic cells. Long pipes get cells up to 1.6x longer along the pipe."""
+    size = np.asarray(dmax, float) - np.asarray(dmin, float)
+    stretch = np.ones(3)
+    if flow_mode == "internal":
+        ax = int(np.argmax(size))
+        stretch[ax] = min(1.6, max(1.0, size[ax] / np.partition(size, 1)[1]))
+    h = (np.prod(size / stretch) / CELL_BUDGET.get(resolution, CELL_BUDGET["standard"])) ** (1.0 / 3.0)
+    n = np.clip(np.round(size / (h * stretch)), 10, 320).astype(int)
+    return int(n[0]), int(n[1]), int(n[2])
+
+
+def port_axis(part: Dict[str, Any]) -> Tuple[int, int]:
+    """(axis, sign) a flow part acts along. Outlets use their thinnest dimension."""
+    if part["role"] == "outlet":
+        return int(np.argmin(part["dims"])), 1
+    d = np.asarray(part.get("bc", {}).get("direction", [1.0, 0.0, 0.0]), float)
+    if not np.any(d):
+        d = np.array([1.0, 0.0, 0.0])
+    ax = int(np.argmax(np.abs(d)))
+    return ax, 1 if d[ax] >= 0 else -1
+
+
+def _main_opening(face: np.ndarray, free: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """The opening a port mostly sits in: (port cells inside it, the whole opening).
+
+    A square port in a round pipe has corners outside the pipe; those are dropped here.
+    """
+    lab, n = ndimage.label(free)
+    overlap = np.bincount(lab[face & free], minlength=n + 1)
+    overlap[0] = 0
+    main = np.isin(lab, np.flatnonzero(overlap >= max(1, 0.4 * overlap.max())))
+    return face & main, main
+
+
+def _internal_region(solid_mask: np.ndarray, bc_mask: np.ndarray, bc_part_grid: np.ndarray, parts: List[Dict[str, Any]]) -> np.ndarray:
+    """Cells reached from the downstream side of the inlets (or from fans) without passing a port."""
+    ports = (bc_mask == 1) | (bc_mask == 2)
+    lab, _ = ndimage.label((solid_mask == 0) & ~ports)
+    seeds = np.zeros(solid_mask.shape, bool)
+    for idx, p in enumerate(parts):
+        cells = bc_part_grid == idx
+        if p["role"] == "inlet":
+            ax, sg = port_axis(p)
+            c = np.moveaxis(cells, ax, 0)
+            t = np.moveaxis(seeds, ax, 0)
+            if sg > 0:
+                t[1:] |= c[:-1]
+            else:
+                t[:-1] |= c[1:]
+        elif p["role"] == "fan":
+            seeds |= cells
+    ids = np.unique(lab[seeds])
+    return np.isin(lab, ids[ids > 0]) | ports
+
+
+ROLE_CODE = {"inlet": 1, "outlet": 2, "fan": 3, "heater": 4, "resistance": 5}
 
 
 def voxelize_project(
@@ -1044,77 +874,72 @@ def voxelize_project(
     dx = float((dmax[0] - dmin[0]) / nx)
     dy = float((dmax[1] - dmin[1]) / ny)
     dz = float((dmax[2] - dmin[2]) / nz)
-    shell_r = 0.66 * max(dx, dy, dz)
+    shape, h = (nx, ny, nz), (dx, dy, dz)
 
-    part_grid = np.full((nx, ny, nz), -1, dtype=np.int16)
-    bc_mask = np.zeros((nx, ny, nz), dtype=np.int8)  # 0=none, 1=inlet, 2=outlet, 3=fan, 4=heater
-    bc_part_grid = np.full((nx, ny, nz), -1, dtype=np.int16)
+    part_grid = np.full(shape, -1, dtype=np.int16)
+    bc_mask = np.zeros(shape, dtype=np.int8)  # see ROLE_CODE
+    bc_part_grid = np.full(shape, -1, dtype=np.int16)
+    port_clip: Dict[int, float] = {}  # share of a port's section that is not cut off by walls
 
     meshes_map = load_part_meshes(proj["project_id"])
     parts = proj["parts"]
 
-    # Pass 1: Solid / Roofing / Glazing parts
-    for idx, p in enumerate(parts):
-        if p["role"] != "solid":
-            continue
-        pid = p["part_id"]
-        if pid not in meshes_map:
-            continue
-        v, f = meshes_map[pid]
-        if len(f) == 0:
-            continue
-        v64 = np.asarray(v, dtype=np.float64)
-        f32 = np.asarray(f, dtype=np.int32)
-        _rasterize_triangles_surface(
-            v64, f32,
-            float(dmin[0]), float(dmin[1]), float(dmin[2]),
-            dx, dy, dz, nx, ny, nz, shell_r, idx, part_grid,
-        )
-        if p.get("is_watertight", False):
-            _fill_watertight_parity_x(
-                v64, f32,
-                float(dmin[0]), float(dmin[1]), float(dmin[2]),
-                dx, dy, dz, nx, ny, nz, idx, part_grid,
-            )
+    def occupancy(p: Dict[str, Any]) -> np.ndarray:
+        v, f = meshes_map[p["part_id"]]
+        return voxelize_mesh(v, f, p.get("is_watertight", False), dmin, h, shape)
 
-    # Pass 2: Cutout openings carve solid voxels back to air/fluid
-    for idx, p in enumerate(parts):
-        if p["role"] != "cutout":
-            continue
-        bmin = p["bbox_min"]
-        bmax = p["bbox_max"]
-        _fill_box_mask(
-            float(dmin[0]), float(dmin[1]), float(dmin[2]),
-            dx, dy, dz, nx, ny, nz,
-            bmin[0], bmin[1], bmin[2], bmax[0], bmax[1], bmax[2],
-            -1, part_grid,
-        )
+    for idx, p in enumerate(parts):  # solids and heat sources; later parts win where they overlap
+        if p["role"] in ("solid", "heater") and p["part_id"] in meshes_map:
+            occ = occupancy(p)
+            part_grid[occ] = idx
+            if p["role"] == "heater":
+                bc_mask[occ] = ROLE_CODE["heater"]
+                bc_part_grid[occ] = idx
+    for p in parts:
+        if p["role"] == "cutout" and p["part_id"] in meshes_map:
+            occ = occupancy(p)
+            part_grid[occ] = -1
+            bc_mask[occ] = 0
+            bc_part_grid[occ] = -1
 
-    # Pass 3: Boundary/port zones (inlet, outlet, fan, heater)
-    role_code = {"inlet": 1, "outlet": 2, "fan": 3, "heater": 4}
-    for idx, p in enumerate(parts):
-        r = p["role"]
-        if r not in role_code:
+    for idx, p in enumerate(parts):  # flow ports, fans and resistances
+        if p["role"] not in ("inlet", "outlet", "fan", "resistance") or p["part_id"] not in meshes_map:
             continue
-        bmin = p["bbox_min"]
-        bmax = p["bbox_max"]
-        code = role_code[r]
-        _fill_box_mask(
-            float(dmin[0]), float(dmin[1]), float(dmin[2]),
-            dx, dy, dz, nx, ny, nz,
-            bmin[0], bmin[1], bmin[2], bmax[0], bmax[1], bmax[2],
-            code, bc_mask,
-        )
-        _fill_box_mask(
-            float(dmin[0]), float(dmin[1]), float(dmin[2]),
-            dx, dy, dz, nx, ny, nz,
-            bmin[0], bmin[1], bmin[2], bmax[0], bmax[1], bmax[2],
-            idx, bc_part_grid,
-        )
-        # Ensure inlet/outlet/fan cells are fluid (not blocked by a solid end cap)
-        if code in (1, 2, 3):
-            mask_bc = bc_mask == code
-            part_grid[mask_bc] = -1
+        occ = np.moveaxis(occupancy(p), port_axis(p)[0], 0)
+        grid = np.moveaxis(part_grid, port_axis(p)[0], 0)
+        layers = np.flatnonzero(occ.any(axis=(1, 2)))
+        if layers.size == 0:
+            continue
+        if p["role"] in ("fan", "resistance"):  # a thin fan in a thick wall still opens the wall
+            lo, hi = int(layers[0]), int(layers[-1])
+            for step in (-1, 1):
+                edge = lo if step < 0 else hi
+                face = occ[edge].copy()
+                for m in range(1, 5):
+                    q = edge + step * m
+                    if q < 0 or q >= grid.shape[0] or (grid[q][face] >= 0).mean() < 0.7:
+                        break
+                    occ[q] = face
+            layers = np.flatnonzero(occ.any(axis=(1, 2)))
+        clip = []
+        for q in layers:
+            face = occ[q]
+            n0 = int(face.sum())
+            free = grid[q] < 0
+            if (face & free).sum() >= 0.3 * face.sum():
+                face, whole = _main_opening(face, free)  # sits in an open bore: do not cut the wall
+                if p["role"] != "fan":
+                    # fill the bore only if it is closed all round and about the size of the port
+                    edge = whole[0].any() or whole[-1].any() or whole[:, 0].any() or whole[:, -1].any()
+                    if not edge and whole.sum() <= 1.7 * face.sum() + 8:
+                        face = whole
+            occ[q] = face
+            clip.append(face.sum() / n0)
+            grid[q][face] = -1
+        occ = np.moveaxis(occ, 0, port_axis(p)[0])
+        bc_mask[occ] = ROLE_CODE[p["role"]]
+        bc_part_grid[occ] = idx
+        port_clip[idx] = float(min(1.0, np.mean(clip)))
 
     # Build solid_mask: 0=fluid, 1=solid/roof, 2=glazing, 3=heater solid
     solid_mask = np.zeros((nx, ny, nz), dtype=np.int8)
@@ -1123,6 +948,8 @@ def voxelize_project(
     mat_trans = np.ones((nx, ny, nz), dtype=np.float32)
     mat_rho_cp = np.full((nx, ny, nz), 1200.0, dtype=np.float32)
     mat_uval = np.zeros((nx, ny, nz), dtype=np.float32)
+    mat_eps = np.zeros((nx, ny, nz), dtype=np.float32)
+    mat_rough = np.zeros((nx, ny, nz), dtype=np.float32)
 
     all_mats = registry.get_by_id_map()
     for idx, p in enumerate(parts):
@@ -1136,17 +963,20 @@ def voxelize_project(
         mat_trans[sel] = float(m_info["transmit"]) if m_info["behavior"] == "glazing" else 0.0
         mat_rho_cp[sel] = float(max(1e4, m_info["rho"] * m_info["cp"]))
         mat_uval[sel] = float(m_info["u_val"])
+        mat_eps[sel] = float(m_info["emissivity"])
+        mat_rough[sel] = float(m_info["roughness_mm"]) / 1000.0
 
     # Active fluid flag: 1=active fluid, 0=solid, -1=inactive exterior void (in internal mode)
     active = np.where(solid_mask == 0, np.int8(1), np.int8(0))
     if flow_mode == "internal":
-        reach = _flood_fill_internal(solid_mask, bc_mask)
-        active[(solid_mask == 0) & (reach == 0)] = -1
+        reach = _internal_region(solid_mask, bc_mask, bc_part_grid, parts)
+        active[(solid_mask == 0) & ~reach] = -1
 
     return {
         "part_grid": part_grid,
         "bc_mask": bc_mask,
         "bc_part_grid": bc_part_grid,
+        "port_clip": port_clip,
         "solid_mask": solid_mask,
         "active": active,
         "mat_k": mat_k,
@@ -1154,6 +984,8 @@ def voxelize_project(
         "mat_trans": mat_trans,
         "mat_rho_cp": mat_rho_cp,
         "mat_uval": mat_uval,
+        "mat_eps": mat_eps,
+        "mat_rough": mat_rough,
         "dmin": dmin.astype(np.float64),
         "dmax": dmax.astype(np.float64),
         "dx": np.float64(dx),

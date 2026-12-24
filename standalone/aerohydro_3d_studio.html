@@ -2851,7 +2851,7 @@
     let massIn = 0, massOut = 0, lastRe = 50000, peakP = rho * g * hs / 1000, minP = peakP;
     const beats = [];
 
-    const steps = Math.min(45000, Math.max(500, Math.ceil(dur / dt)));
+    const steps = Math.max(500, Math.ceil(dur / dt));
     const sampleEvery = Math.max(1, Math.floor(steps / 320));
     const ts = [], pBody = [], pAir = [], vDrive = [], wArr = [], cArr = [], profiles = [];
     let binMax = -1e9, binMin = 1e9;

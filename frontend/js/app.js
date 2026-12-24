@@ -8,6 +8,14 @@ const state = {
   currentJob: null,
   pollTimer: null,
   lastSliceData: null,
+  framework: { drivers: [], components: [], solvers: [] },
+};
+
+const esc = (t) => String(t ?? "").replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+// Number from an input; keeps a typed 0, falls back only when the box is empty or invalid
+const num = (id, fallback) => {
+  const v = parseFloat(document.getElementById(id).value);
+  return Number.isFinite(v) ? v : fallback;
 };
 
 const vp = new Viewport3D(document.getElementById("three-container"), {
@@ -43,16 +51,22 @@ function getSimPartResult(pid) {
 async function init() {
   bindUI();
   try {
-    const [hRes, mRes, fRes, sRes] = await Promise.all([
+    const [hRes, mRes, fRes, sRes, fwRes] = await Promise.all([
       fetch("/api/health"),
       fetch("/api/materials"),
       fetch("/api/fluids"),
       fetch("/api/samples"),
+      fetch("/api/framework"),
     ]);
     const health = await hRes.json();
     const mats = await mRes.json();
     const fluids = await fRes.json();
     const samples = await sRes.json();
+    state.framework = await fwRes.json();
+    for (const sv of state.framework.solvers) {
+      const radio = document.querySelector(`input[name="engine"][value="${sv.key}"]`);
+      if (radio) { radio.disabled = !sv.available; radio.closest("label").title = sv.limits.join("\n"); }
+    }
 
     const ofStr = health.openfoam.available ? `OpenFOAM ${health.openfoam.version} Ready` : "OpenFOAM Unavailable";
     document.getElementById("backend-status").textContent = `Python + Numba JIT + ${ofStr} · ${health.materials_count} Materials`;
@@ -122,6 +136,15 @@ async function applyLoadedProject(proj, modelUrl, fitCam = true) {
   renderSelectedPartEditor();
 }
 
+async function errorText(res) {
+  try {
+    const d = (await res.json()).detail;
+    return typeof d === "string" ? d : d.map((e) => `${e.loc.at(-1)}: ${e.msg}`).join("\n");
+  } catch {
+    return `Request failed (${res.status}).`;
+  }
+}
+
 async function patchPart(partId, patch) {
   if (!state.project) return;
   const res = await fetch(`/api/projects/${state.project.project_id}/parts/${partId}`, {
@@ -129,7 +152,12 @@ async function patchPart(partId, patch) {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(patch),
   });
-  if (!res.ok) return;
+  if (!res.ok) {
+    const el = document.getElementById("pe-drv-error");
+    el.textContent = await errorText(res);
+    el.classList.remove("hidden");
+    return;
+  }
   const data = await res.json();
   state.project = data.project;
   await vp.loadModel(data.model_url, false);
@@ -151,8 +179,8 @@ function renderPartsList() {
     const btn = document.createElement("button");
     btn.className = "part-item" + (p.part_id === state.selectedPartId ? " active" : "");
     btn.innerHTML =
-      `<span class="part-item-left"><span class="swatch" style="background:${m.hex}"></span><span>${p.name}</span></span>` +
-      `<span class="badge">${p.role === "solid" ? m.category : p.role}</span>`;
+      `<span class="part-item-left"><span class="swatch" style="background:${m.hex}"></span><span>${esc(p.name)}</span></span>` +
+      `<span class="badge">${esc(p.role === "solid" ? m.category : p.role)}</span>`;
     btn.addEventListener("click", () => selectPart(p.part_id));
     list.appendChild(btn);
   }
@@ -178,19 +206,7 @@ function renderSelectedPartEditor() {
   document.getElementById("pe-cadmat").value = p.auto_classified ? "Auto-Detected" : "User Assigned";
   document.getElementById("pe-mat").value = p.material_key;
 
-  const bcBox = document.getElementById("pe-bc-box");
-  const isPort = ["inlet", "fan", "heater"].includes(p.role);
-  bcBox.classList.toggle("hidden", !isPort);
-  if (isPort) {
-    document.getElementById("pe-bc-vel-wrap").classList.toggle("hidden", p.role === "heater");
-    document.getElementById("pe-bc-dir-wrap").classList.toggle("hidden", p.role === "heater");
-    document.getElementById("pe-bc-temp-wrap").classList.toggle("hidden", p.role !== "heater");
-    document.getElementById("pe-bc-vel").value = p.bc?.velocity_ms ?? 2.5;
-    document.getElementById("pe-bc-temp").value = p.bc?.temp_c ?? 75;
-    const dStr = (p.bc?.direction || [1, 0, 0]).join(",");
-    const dSel = document.getElementById("pe-bc-dir");
-    if (Array.from(dSel.options).some((o) => o.value === dStr)) dSel.value = dStr;
-  }
+  renderDriverForm(p);
 
   const primBox = document.getElementById("pe-prim-box");
   if (p.primitive) {
@@ -207,6 +223,69 @@ function renderSelectedPartEditor() {
   }
 
   matUI.renderCard(p.material_key, p, getSimPartResult(p.part_id));
+}
+
+// The form for inlets, outlets, fans, filters and heaters is built from /api/framework,
+// so a new driver or component on the server appears here without UI changes.
+function driverOptions(role) {
+  return ["fan", "resistance"].includes(role)
+    ? { key: "component", list: state.framework.components.filter((c) => c.role === role) }
+    : { key: "driver", list: state.framework.drivers.filter((d) => d.roles.includes(role)) };
+}
+
+function currentDriver(p, opt) {
+  if (p.bc?.[opt.key]) return p.bc[opt.key];
+  if (p.role === "fan") return { type: "fan_speed", speed_ms: p.bc?.velocity_ms || 2.5 };
+  if (p.role === "resistance") return { type: "loss" };
+  if (p.role === "heater") return { type: "temperature", value: p.bc?.temp_c ?? 75 };
+  if (p.role === "outlet") return { type: "pressure", value: 0 };
+  return p.bc?.velocity_ms > 0 ? { type: "velocity", value: p.bc.velocity_ms } : { type: "global_speed" };
+}
+
+function renderDriverForm(p) {
+  const opt = driverOptions(p.role);
+  const box = document.getElementById("pe-bc-box");
+  box.classList.toggle("hidden", !opt.list.length);
+  document.getElementById("pe-drv-error").classList.add("hidden");
+  if (!opt.list.length) return;
+  const cur = currentDriver(p, opt);
+  const sel = document.getElementById("pe-drv-type");
+  sel.replaceChildren(...opt.list.map((d) => new Option(d.name, d.key)));
+  sel.value = cur.type;
+  document.getElementById("pe-drv-label").textContent = opt.key === "component" ? "Component Type" : "Set By";
+  renderDriverFields(opt.list.find((d) => d.key === cur.type), cur);
+  document.getElementById("pe-bc-dir-wrap").classList.toggle("hidden", !["inlet", "fan", "resistance"].includes(p.role));
+  const dStr = (p.bc?.direction || [1, 0, 0]).join(",");
+  const dSel = document.getElementById("pe-bc-dir");
+  if (Array.from(dSel.options).some((o) => o.value === dStr)) dSel.value = dStr;
+}
+
+function renderDriverFields(def, values = {}) {
+  const wrap = document.getElementById("pe-drv-fields");
+  wrap.replaceChildren(...(def?.fields || []).map((f) => {
+    const label = document.createElement("label");
+    if (f.type === "curve") label.className = "span-2";
+    const cap = document.createElement("span");
+    cap.textContent = f.unit ? `${f.label} (${f.unit})` : f.label;
+    const inp = document.createElement("input");
+    inp.className = "input mono";
+    inp.dataset.key = f.key;
+    if (f.type !== "curve") { inp.type = "number"; inp.step = "any"; inp.min = f.min; inp.max = f.max; }
+    inp.value = values[f.key] ?? f.default;
+    inp.addEventListener("change", saveDriver);
+    label.append(cap, inp);
+    return label;
+  }));
+  document.getElementById("pe-drv-desc").textContent = def?.desc || "";
+}
+
+function saveDriver() {
+  const p = getPart(state.selectedPartId);
+  if (!p) return;
+  const opt = driverOptions(p.role);
+  const value = { type: document.getElementById("pe-drv-type").value };
+  for (const i of document.querySelectorAll("#pe-drv-fields input")) value[i.dataset.key] = i.type === "number" ? parseFloat(i.value) : i.value;
+  patchPart(p.part_id, { bc: { [opt.key]: value, direction: document.getElementById("pe-bc-dir").value.split(",").map(Number) } });
 }
 
 function handleHoverPart(pid) {
@@ -236,7 +315,7 @@ function handleHoverPart(pid) {
 // =============================================================================
 async function updateFluidPreview() {
   const key = document.getElementById("sim-fluid").value || "air";
-  const temp = parseFloat(document.getElementById("sim-temp").value) || 25;
+  const temp = num("sim-temp", 27);
   document.getElementById("custom-fluid-box").classList.toggle("hidden", key !== "custom");
   if (key === "custom") {
     document.getElementById("fluid-preview").textContent = "Using custom fluid inputs above.";
@@ -260,14 +339,15 @@ async function runSimulation() {
     resolution: document.getElementById("sim-res").value,
     flow_axis: document.getElementById("sim-axis").value,
     fluid_key: document.getElementById("sim-fluid").value,
-    flow_speed_ms: parseFloat(document.getElementById("sim-speed").value) || 2.5,
-    temp_c: parseFloat(document.getElementById("sim-temp").value) || 27,
-    gravity: parseFloat(document.getElementById("sim-grav").value) || 9.81,
+    flow_speed_ms: num("sim-speed", 2.5),
+    temp_c: num("sim-temp", 27),
+    gravity: num("sim-grav", 9.81),
     thermal_enabled: document.getElementById("sim-thermal").checked,
     solar_enabled: document.getElementById("sim-solar").checked,
-    time_of_day: parseFloat(document.getElementById("sim-tod").value) || 12.5,
-    peak_irradiance_wm2: parseFloat(document.getElementById("sim-irr").value) || 950,
-    latitude_deg: parseFloat(document.getElementById("sim-lat").value) || 14.6,
+    time_of_day: num("sim-tod", 12.5),
+    peak_irradiance_wm2: num("sim-irr", 950),
+    day_of_year: Math.round(num("sim-day", 80)),
+    latitude_deg: num("sim-lat", 14.6),
   };
   if (payload.fluid_key === "custom") {
     payload.custom_fluid = {
@@ -290,7 +370,7 @@ async function runSimulation() {
     body: JSON.stringify(payload),
   });
   if (!res.ok) {
-    errNote.textContent = await res.text();
+    errNote.textContent = await errorText(res);
     errNote.classList.remove("hidden");
     document.getElementById("btn-run-sim").disabled = false;
     document.getElementById("sim-progress-banner").classList.add("hidden");
@@ -401,6 +481,20 @@ async function handleProbePoint(x, y, z) {
   document.getElementById("probe-hud").classList.remove("hidden");
 }
 
+function portsCard(ports) {
+  if (!ports.length) return "";
+  const rows = ports.map((r) =>
+    `<div class="mono">${esc(r.name)}: ${r.q_m3s} m³/s (${r.q_lpm} L/min) · ${r.dp_pa !== undefined ? `Δp=${r.dp_pa} Pa · ${esc(r.component)}` : `P=${r.p_pa} Pa`}${r.note ? ` · ${esc(r.note)}` : ""}</div>`);
+  return `<div class="comp-box"><h4>4. Inlets, Outlets, Fans &amp; Filters</h4>${rows.join("")}</div>`;
+}
+
+function renderQuality(q, checks) {
+  const box = document.getElementById("quality-box");
+  const title = { ok: "Result checks passed", check: "Use with care", unreliable: "Do not use this result" }[q] || q;
+  box.className = `quality ${q}`;
+  box.innerHTML = `<strong>${esc(title)}</strong>` + (checks.length ? `<ul>${checks.map((c) => `<li>${esc(c.message)}</li>`).join("")}</ul>` : "Mass balance and size checks are within limits. This is not a substitute for comparing with measurements.");
+}
+
 function renderComputations(job) {
   const c = job.computations.cards;
   const f = c.fluid, pf = c.pressure_forces, th = c.thermal;
@@ -418,23 +512,24 @@ function renderComputations(job) {
 
   document.getElementById("comp-cards").innerHTML = `
     <div class="comp-box"><h4>1. Fluid &amp; Flow Regime</h4>
-      <div class="mono">${f.name} · ρ=${f.rho} kg/m³ · Re=${Math.round(f.reynolds).toLocaleString()} (${f.regime})</div>
+      <div class="mono">${esc(f.name)} · ρ=${f.rho} kg/m³ · Re=${Math.round(f.reynolds).toLocaleString()} (${f.regime})</div>
       <div class="mono muted">v_mean=${f.v_mean_ms} m/s · v_max=${f.v_max_ms} m/s · P_dyn=${f.p_dyn_pa} Pa${f.cav_margin_kpa !== null ? ` · Cav mrg=${f.cav_margin_kpa} kPa` : ""}</div>
     </div>
     <div class="comp-box"><h4>2. Mass Balance, ΔP &amp; Forces</h4>
-      <div class="mono">ΔP=${pf.delta_p_pa} Pa · Q=${pf.q_in_lpm} L/min · ṁ=${pf.m_dot_kgs} kg/s (err ${pf.mass_err_pct}%)</div>
+      <div class="mono">ΔP=${pf.delta_p_pa} Pa · Q=${pf.q_in_lpm} L/min · ṁ=${pf.m_dot_kgs} kg/s (mass error ${pf.mass_err_pct === null ? "not measured" : pf.mass_err_pct + "%"})</div>
       <div class="mono muted">Fx=${pf.fx_n} N · Fy=${pf.fy_n} N · Fz=${pf.fz_n} N · Power=${pf.power_w} W</div>
     </div>
     <div class="comp-box"><h4>3. Heat Transfer &amp; Solar Load</h4>
-      <div class="mono">I_DNI=${th.i_dni_wm2} W/m² · Absorbed=${th.solar_absorbed_w} W · Cond=${th.conductive_load_w} W</div>
-      <div class="mono muted">T_solid,pk=${th.t_solid_peak_c}°C · T_fluid=${th.t_fluid_avg_c}°C · Q_vent=${th.q_vent_w} W</div>
-    </div>`;
+      <div class="mono">I_DNI=${th.i_dni_wm2} W/m² · Absorbed=${th.solar_absorbed_w} W · Radiated=${th.heat_radiated_w} W</div>
+      <div class="mono muted">T_solid,pk=${th.t_solid_peak_c}°C · T_fluid=${th.t_fluid_avg_c}°C · To fluid=${th.heat_to_fluid_w} W</div>
+    </div>${portsCard(c.ports || [])}`;
+  renderQuality(c.quality, job.checks || []);
 
   const tbody = document.getElementById("comp-part-tbody");
   tbody.innerHTML = "";
   for (const pr of job.computations.part_results) {
     const tr = document.createElement("tr");
-    tr.innerHTML = `<td>${pr.name}</td><td>${pr.material_name}</td><td class="mono">${pr.t_peak_c.toFixed(1)}°C</td><td class="mono">${pr.p_avg_pa.toFixed(1)}</td><td class="mono">${pr.k}/${pr.absorb.toFixed(2)}</td>`;
+    tr.innerHTML = `<td>${esc(pr.name)}</td><td>${esc(pr.material_name)}</td><td class="mono">${pr.t_peak_c.toFixed(1)}°C</td><td class="mono">${pr.p_avg_pa.toFixed(1)}</td><td class="mono">${pr.k}/${pr.absorb.toFixed(2)}</td>`;
     tbody.appendChild(tr);
   }
   document.getElementById("comp-report-pre").textContent = job.computations.report_text;
@@ -557,7 +652,7 @@ function bindUI() {
     fd.append("up_axis", document.getElementById("up-axis").value);
     const res = await fetch("/api/projects/upload", { method: "POST", body: fd });
     if (!res.ok) {
-      errEl.textContent = await res.text();
+      errEl.textContent = await errorText(res);
       errEl.classList.remove("hidden");
       return;
     }
@@ -578,10 +673,10 @@ function bindUI() {
       kind: document.getElementById("ap-kind").value,
       role: document.getElementById("ap-role").value,
       material_key: document.getElementById("ap-mat").value,
-      x: parseFloat(document.getElementById("ap-x").value) || 0,
-      y: parseFloat(document.getElementById("ap-y").value) || 1.5,
-      z: parseFloat(document.getElementById("ap-z").value) || 0,
-      tilt_deg: parseFloat(document.getElementById("ap-tilt").value) || 0,
+      x: num("ap-x", 0),
+      y: num("ap-y", 1.5),
+      z: num("ap-z", 0),
+      tilt_deg: num("ap-tilt", 0),
       w: parseFloat(document.getElementById("ap-w").value) || 2.0,
       h: parseFloat(document.getElementById("ap-h").value) || 2.0,
       d: parseFloat(document.getElementById("ap-d").value) || 0.4,
@@ -622,31 +717,23 @@ function bindUI() {
     renderSelectedPartEditor();
   });
 
-  const updateBC = () => {
+  document.getElementById("pe-drv-type").addEventListener("change", (e) => {
     const p = getPart(state.selectedPartId);
     if (!p) return;
-    const dir = document.getElementById("pe-bc-dir").value.split(",").map(Number);
-    patchPart(p.part_id, {
-      bc: {
-        velocity_ms: parseFloat(document.getElementById("pe-bc-vel").value) || 0,
-        temp_c: parseFloat(document.getElementById("pe-bc-temp").value) || 75,
-        direction: dir,
-      },
-    });
-  };
-  document.getElementById("pe-bc-vel").addEventListener("change", updateBC);
-  document.getElementById("pe-bc-temp").addEventListener("change", updateBC);
-  document.getElementById("pe-bc-dir").addEventListener("change", updateBC);
+    renderDriverFields(driverOptions(p.role).list.find((d) => d.key === e.target.value));
+    saveDriver();
+  });
+  document.getElementById("pe-bc-dir").addEventListener("change", saveDriver);
 
   document.getElementById("btn-pp-apply").addEventListener("click", () => {
     const p = getPart(state.selectedPartId);
     if (!p?.primitive) return;
     patchPart(p.part_id, {
       primitive: {
-        x: parseFloat(document.getElementById("pp-x").value) || 0,
-        y: parseFloat(document.getElementById("pp-y").value) || 1,
-        z: parseFloat(document.getElementById("pp-z").value) || 0,
-        tilt_deg: parseFloat(document.getElementById("pp-tilt").value) || 0,
+        x: num("pp-x", 0),
+        y: num("pp-y", 1),
+        z: num("pp-z", 0),
+        tilt_deg: num("pp-tilt", 0),
         w: parseFloat(document.getElementById("pp-w").value) || 1,
         h: parseFloat(document.getElementById("pp-h").value) || 1,
         d: parseFloat(document.getElementById("pp-d").value) || 0.4,
