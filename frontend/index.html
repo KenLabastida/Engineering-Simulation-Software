@@ -1,0 +1,663 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AeroHydro 3D Engineering Studio — OpenFOAM &amp; Multiphysics CFD</title>
+  <meta name="description" content="Universal 3D CAD Fluid Dynamics, Conjugate Heat Transfer, OpenFOAM 1912 RANS, and Hydraulic Ram Pump Engineering Simulation Studio." />
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%230ea5e9' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M12 2 2 7l10 5 10-5-10-5Z'/%3E%3Cpath d='m2 17 10 5 10-5'/%3E%3Cpath d='m2 12 10 5 10-5'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="/static/css/style.css" />
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "/static/vendor/three/build/three.module.js",
+        "three/addons/": "/static/vendor/three/examples/jsm/"
+      }
+    }
+  </script>
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <!-- Top Header -->
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 2 2 7l10 5 10-5-10-5Z"/>
+            <path d="m2 17 10 5 10-5"/>
+            <path d="m2 12 10 5 10-5"/>
+          </svg>
+        </div>
+        <div class="brand-text">
+          <h1>AeroHydro 3D Engineering Studio</h1>
+          <p id="backend-status" class="sub">Connecting to Python / OpenFOAM 1912 solver...</p>
+        </div>
+      </div>
+
+      <nav class="mode-nav" aria-label="Workspace mode">
+        <button id="nav-cfd" class="nav-btn active" type="button">Universal 3D CFD &amp; Heat Lab</button>
+        <button id="nav-ram" class="nav-btn" type="button">Hydraulic Ram Pump Lab</button>
+      </nav>
+
+      <div class="topbar-actions">
+        <button id="btn-theme" class="btn btn-ghost" type="button" title="Toggle light/dark theme">Light Mode</button>
+      </div>
+    </header>
+
+    <!-- ==================== MODE 1: UNIVERSAL 3D CFD & MULTIPHYSICS ==================== -->
+    <main id="view-cfd" class="workspace">
+      <!-- Left/Center Viewport Column -->
+      <div class="viewport-col">
+        <!-- CAD Import & Sample Toolbar -->
+        <div class="cad-bar">
+          <div class="cad-group">
+            <label class="field-inline" for="sample-select">
+              <span>Sample 3D:</span>
+              <select id="sample-select" class="select"></select>
+            </label>
+            <button id="btn-load-sample" class="btn btn-secondary" type="button">Load</button>
+            <button id="btn-blank-model" class="btn btn-ghost" type="button">Blank</button>
+          </div>
+
+          <div class="cad-group">
+            <button id="btn-open-upload" class="btn btn-secondary" type="button">Import CAD (.glb/.obj/.stl)</button>
+            <button id="btn-open-addpart" class="btn btn-primary" type="button">+ Add 3D Part / Port</button>
+          </div>
+        </div>
+
+        <!-- Three.js WebGL 3D Viewport -->
+        <div class="viewport-frame">
+          <div id="three-container" class="three-container"></div>
+
+          <!-- Hover / Click Material Identifier Overlay -->
+          <div id="hover-hud" class="hud-card hidden">
+            <div class="hud-title-row">
+              <span id="hud-swatch" class="swatch"></span>
+              <strong id="hud-name">Part Name</strong>
+              <span id="hud-role" class="badge">solid</span>
+            </div>
+            <div id="hud-mat" class="hud-sub">Material</div>
+            <div id="hud-props" class="hud-mono"></div>
+            <div id="hud-sim" class="hud-mono hud-accent"></div>
+          </div>
+
+          <!-- Probe Result Toast -->
+          <div id="probe-hud" class="hud-card hud-bottom-left hidden">
+            <div class="hud-title-row">
+              <strong>3D Field Probe</strong>
+              <button id="btn-close-probe" class="mini-close" type="button">&times;</button>
+            </div>
+            <div id="probe-body" class="hud-mono"></div>
+          </div>
+
+          <!-- Colorbar Legend -->
+          <div id="colorbar-hud" class="hud-card hud-bottom-right hidden">
+            <div class="cb-labels">
+              <span id="cb-min" class="mono">0</span>
+              <strong id="cb-title">Speed (m/s)</strong>
+              <span id="cb-max" class="mono">10</span>
+            </div>
+            <div id="cb-bar" class="cb-bar"></div>
+          </div>
+
+          <!-- Viewport Overlay Hint -->
+          <div id="vp-hint" class="vp-hint">
+            Drag: orbit · Scroll: zoom · Right-drag: pan · Click 3D part: identify &amp; assign material
+          </div>
+
+          <!-- Simulation Progress Overlay Banner -->
+          <div id="sim-progress-banner" class="sim-banner hidden">
+            <div class="sim-banner-row">
+              <strong id="sim-prog-msg">Solving 3D CFD...</strong>
+              <span id="sim-prog-pct" class="mono">0%</span>
+            </div>
+            <div class="prog-track"><div id="sim-prog-fill" class="prog-fill"></div></div>
+          </div>
+        </div>
+
+        <!-- 3D Visualization & Slicer Controls Strip -->
+        <div class="slice-bar">
+          <div class="slice-group">
+            <label class="check"><input id="chk-slice" type="checkbox" checked /><span>Cut-Plane Slice</span></label>
+            <select id="slice-axis" class="select select-sm">
+              <option value="z" selected>Z-Slice (XY)</option>
+              <option value="y">Y-Slice (XZ)</option>
+              <option value="x">X-Slice (YZ)</option>
+            </select>
+            <input id="slice-index" type="range" min="0" max="39" value="20" class="range-sm" />
+            <span id="slice-idx-lbl" class="mono small muted">20/39</span>
+          </div>
+
+          <div class="slice-group">
+            <span class="small muted">Field:</span>
+            <select id="slice-field" class="select select-sm">
+              <option value="speed" selected>Velocity (m/s)</option>
+              <option value="pressure">Pressure (Pa)</option>
+              <option value="temp">Temperature (°C)</option>
+            </select>
+            <label class="check"><input id="chk-streamlines" type="checkbox" checked /><span>Streamlines</span></label>
+            <label class="check"><input id="chk-xray" type="checkbox" /><span>X-Ray Solids</span></label>
+            <label class="check"><input id="chk-probe-mode" type="checkbox" /><span>Probe Slice</span></label>
+          </div>
+        </div>
+
+        <!-- Quick Summary Metrics Cards -->
+        <div class="metrics-grid">
+          <div class="metric-card">
+            <span class="metric-label">Model Dimensions</span>
+            <strong id="met-dims" class="mono metric-val">—</strong>
+            <span id="met-parts" class="metric-sub">0 parts</span>
+          </div>
+          <div class="metric-card">
+            <span class="metric-label">Peak Velocity</span>
+            <strong id="met-vmax" class="mono metric-val">—</strong>
+            <span id="met-vmean" class="metric-sub">Mean —</span>
+          </div>
+          <div class="metric-card">
+            <span class="metric-label">Pressure Drop (ΔP)</span>
+            <strong id="met-dp" class="mono metric-val">—</strong>
+            <span id="met-re" class="metric-sub">Re —</span>
+          </div>
+          <div class="metric-card">
+            <span class="metric-label">Net Drag / Force (Fx)</span>
+            <strong id="met-fx" class="mono metric-val">—</strong>
+            <span id="met-cd" class="metric-sub">Cd —</span>
+          </div>
+          <div class="metric-card">
+            <span class="metric-label">Peak Surface Temp</span>
+            <strong id="met-tpeak" class="mono metric-val">—</strong>
+            <span id="met-tfluid" class="metric-sub">Fluid —</span>
+          </div>
+          <div class="metric-card">
+            <span class="metric-label">Solar / Cond. Load</span>
+            <strong id="met-qload" class="mono metric-val">—</strong>
+            <span id="met-solver" class="metric-sub">Not run yet</span>
+          </div>
+        </div>
+
+        <!-- Convergence Residuals & Solver Log Drawer -->
+        <div class="panel-card">
+          <div class="panel-card-head">
+            <strong>Solver Residuals &amp; Execution Log</strong>
+            <span id="res-meta" class="small mono muted">Ready</span>
+          </div>
+          <div class="res-grid">
+            <canvas id="res-chart" class="chart-canvas"></canvas>
+            <pre id="solver-log" class="log-box">Upload any SketchUp/AutoCAD 3D file (.glb, .obj, .stl) or load a sample model, verify materials &amp; ports, then click Run 3D Simulation.</pre>
+          </div>
+        </div>
+      </div>
+
+      <!-- Right Inspector Column -->
+      <aside class="inspector">
+        <div class="insp-tabs">
+          <button id="it-parts" class="insp-tab active" type="button">Parts &amp; Materials</button>
+          <button id="it-solver" class="insp-tab" type="button">Physics &amp; Solver</button>
+          <button id="it-comp" class="insp-tab" type="button">Computations</button>
+        </div>
+
+        <!-- TAB 1: PARTS & MATERIALS -->
+        <div id="pane-parts" class="insp-pane">
+          <div class="pane-section">
+            <div class="section-head">
+              <h3>3D Components (<span id="parts-count">0</span>)</h3>
+              <span class="small muted">Click in 3D or list</span>
+            </div>
+            <div id="parts-list" class="parts-list"></div>
+          </div>
+
+          <div id="selected-part-editor" class="pane-section">
+            <div class="section-head">
+              <h3>Selected Component</h3>
+              <button id="btn-del-part" class="btn btn-danger btn-xs" type="button">Delete</button>
+            </div>
+
+            <div class="form-grid">
+              <label class="span-2">
+                <span>Part Name</span>
+                <input id="pe-name" type="text" class="input" />
+              </label>
+
+              <label>
+                <span>Component Role</span>
+                <select id="pe-role" class="select">
+                  <option value="solid">Solid Structure / Wall</option>
+                  <option value="cutout">Opening / Window Cutout</option>
+                  <option value="inlet">Flow Inlet Port</option>
+                  <option value="outlet">Flow Outlet Port</option>
+                  <option value="fan">Mechanical Fan / Blower</option>
+                  <option value="heater">Heat Source Block</option>
+                </select>
+              </label>
+
+              <label>
+                <span>Tag Status</span>
+                <input id="pe-cadmat" type="text" class="input" readonly />
+              </label>
+            </div>
+
+            <!-- Boundary Condition Settings (shown for inlet/fan/heater) -->
+            <div id="pe-bc-box" class="bc-box hidden">
+              <div class="form-grid">
+                <label id="pe-bc-vel-wrap">
+                  <span>Port Speed (m/s)</span>
+                  <input id="pe-bc-vel" type="number" step="0.1" min="0" max="60" class="input mono" />
+                </label>
+                <label id="pe-bc-temp-wrap" class="hidden">
+                  <span>Heat Temp (°C)</span>
+                  <input id="pe-bc-temp" type="number" step="1" min="20" max="300" class="input mono" />
+                </label>
+                <label id="pe-bc-dir-wrap">
+                  <span>Flow Direction</span>
+                  <select id="pe-bc-dir" class="select">
+                    <option value="1,0,0">+X (Right)</option>
+                    <option value="-1,0,0">-X (Left)</option>
+                    <option value="0,1,0">+Y (Up)</option>
+                    <option value="0,-1,0">-Y (Down)</option>
+                    <option value="0,0,1">+Z (Front)</option>
+                    <option value="0,0,-1">-Z (Back)</option>
+                  </select>
+                </label>
+              </div>
+            </div>
+
+            <!-- Material Assignment & Database Card -->
+            <div class="mat-section">
+              <div class="section-head">
+                <label for="pe-mat">Assigned Material</label>
+                <div class="btn-row">
+                  <button id="btn-mat-edit" class="btn btn-ghost btn-xs" type="button">Edit Props</button>
+                  <button id="btn-mat-new" class="btn btn-secondary btn-xs" type="button">+ Custom</button>
+                </div>
+              </div>
+              <select id="pe-mat" class="select"></select>
+
+              <div id="mat-card" class="mat-card">
+                <div class="mat-card-top">
+                  <span class="mat-name-line">
+                    <span id="mc-swatch" class="swatch"></span>
+                    <strong id="mc-name">—</strong>
+                  </span>
+                  <span id="mc-cat" class="badge">—</span>
+                </div>
+                <p id="mc-desc" class="small muted"></p>
+                <div id="mc-grid" class="mat-props-grid mono"></div>
+              </div>
+
+              <!-- Custom / Edit Material Form -->
+              <div id="mat-form" class="mat-form hidden">
+                <div class="section-head">
+                  <strong id="mf-title">Create Custom Material</strong>
+                  <button id="btn-mf-close" class="mini-close" type="button">&times;</button>
+                </div>
+                <div class="form-grid">
+                  <label class="span-2">
+                    <span>Material Name</span>
+                    <input id="mf-name" type="text" class="input" placeholder="e.g. Nipa Thatch / AAC Block" />
+                  </label>
+                  <label>
+                    <span>Category</span>
+                    <input id="mf-cat" type="text" class="input" value="Custom" />
+                  </label>
+                  <label>
+                    <span>Thermal Behavior</span>
+                    <select id="mf-behavior" class="select">
+                      <option value="solid">Solid Wall / Pipe</option>
+                      <option value="roof">Roof / Cladding</option>
+                      <option value="glazing">Glazing (Translucent)</option>
+                    </select>
+                  </label>
+                  <label>
+                    <span>k (W/m·K)</span>
+                    <input id="mf-k" type="number" step="0.01" class="input mono" value="0.50" />
+                  </label>
+                  <label>
+                    <span>U-Value (W/m²·K)</span>
+                    <input id="mf-u" type="number" step="0.05" class="input mono" value="1.40" />
+                  </label>
+                  <label>
+                    <span>Solar Absorb α (0-1)</span>
+                    <input id="mf-alpha" type="number" step="0.02" min="0.01" max="0.99" class="input mono" value="0.60" />
+                  </label>
+                  <label>
+                    <span>Solar Transm. τ (0-1)</span>
+                    <input id="mf-tau" type="number" step="0.02" min="0" max="0.98" class="input mono" value="0.00" />
+                  </label>
+                  <label>
+                    <span>Density ρ (kg/m³)</span>
+                    <input id="mf-rho" type="number" step="10" class="input mono" value="1200" />
+                  </label>
+                  <label>
+                    <span>Spec. Heat c_p (J/kg·K)</span>
+                    <input id="mf-cp" type="number" step="10" class="input mono" value="900" />
+                  </label>
+                  <label>
+                    <span>Roughness ε (mm)</span>
+                    <input id="mf-rough" type="number" step="0.005" class="input mono" value="0.10" />
+                  </label>
+                  <label>
+                    <span>Young's E (GPa)</span>
+                    <input id="mf-e" type="number" step="0.5" class="input mono" value="25" />
+                  </label>
+                  <label class="span-2">
+                    <span>Display Color</span>
+                    <input id="mf-color" type="color" class="input color-input" value="#b87333" />
+                  </label>
+                </div>
+                <div class="btn-row-end">
+                  <button id="btn-mf-delete" class="btn btn-danger btn-xs hidden" type="button">Delete Custom</button>
+                  <button id="btn-mf-save" class="btn btn-primary" type="button">Save &amp; Apply Material</button>
+                </div>
+              </div>
+            </div>
+
+            <!-- Primitive Transform Editor (shown only for built-in parametric primitives) -->
+            <div id="pe-prim-box" class="prim-box hidden">
+              <h4 class="small muted">Primitive Dimensions &amp; Position (m)</h4>
+              <div class="form-grid">
+                <label><span>Pos X</span><input id="pp-x" type="number" step="0.25" class="input mono" /></label>
+                <label><span>Pos Y</span><input id="pp-y" type="number" step="0.25" class="input mono" /></label>
+                <label><span>Pos Z</span><input id="pp-z" type="number" step="0.25" class="input mono" /></label>
+                <label><span>Tilt (°)</span><input id="pp-tilt" type="number" step="1" class="input mono" /></label>
+                <label><span>Width (X)</span><input id="pp-w" type="number" step="0.1" class="input mono" /></label>
+                <label><span>Height (Y)</span><input id="pp-h" type="number" step="0.1" class="input mono" /></label>
+                <label class="span-2"><span>Depth (Z)</span><input id="pp-d" type="number" step="0.1" class="input mono" /></label>
+              </div>
+              <button id="btn-pp-apply" class="btn btn-secondary btn-block" type="button">Update 3D Geometry</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- TAB 2: PHYSICS & SOLVER -->
+        <div id="pane-solver" class="insp-pane hidden">
+          <div class="pane-section">
+            <h3>Solver Engine</h3>
+            <div class="engine-cards">
+              <label class="radio-card">
+                <input type="radio" name="engine" value="cfd3d" checked />
+                <div>
+                  <strong>3D Multiphysics CHT (Numba)</strong>
+                  <span class="small muted">Air/Water/Oil, Internal &amp; External, Conjugate Heat Transfer &amp; 3D Solar Shadows</span>
+                </div>
+              </label>
+              <label class="radio-card">
+                <input type="radio" name="engine" value="openfoam" />
+                <div>
+                  <strong>OpenFOAM 1912 (RANS k-ω SST)</strong>
+                  <span class="small muted">Industrial FVM (blockMesh + snappyHexMesh + simpleFoam), External Aero &amp; Exact Drag Forces</span>
+                </div>
+              </label>
+            </div>
+          </div>
+
+          <div class="pane-section form-grid">
+            <label>
+              <span>Flow Mode</span>
+              <select id="sim-mode" class="select">
+                <option value="external">External Wind / Flow</option>
+                <option value="internal">Internal Pipe / Cavity</option>
+              </select>
+            </label>
+            <label>
+              <span>Mesh Resolution</span>
+              <select id="sim-res" class="select">
+                <option value="draft">Draft (Fast ~2s)</option>
+                <option value="standard" selected>Standard (~5s)</option>
+                <option value="fine">Fine (~12s)</option>
+              </select>
+            </label>
+            <label>
+              <span>Flow Axis</span>
+              <select id="sim-axis" class="select">
+                <option value="+x" selected>+X (West → East)</option>
+                <option value="-x">-X (East → West)</option>
+                <option value="+z">+Z (North → South)</option>
+                <option value="-z">-Z (South → North)</option>
+              </select>
+            </label>
+            <label>
+              <span>Fluid Medium</span>
+              <select id="sim-fluid" class="select"></select>
+            </label>
+            <label>
+              <span>Inlet / Wind Speed (m/s)</span>
+              <input id="sim-speed" type="number" step="0.2" min="0.1" max="60" value="2.5" class="input mono" />
+            </label>
+            <label>
+              <span>Ambient / Fluid Temp (°C)</span>
+              <input id="sim-temp" type="number" step="1" min="-10" max="200" value="27" class="input mono" />
+            </label>
+            <label class="span-2">
+              <span>Gravity (m/s²)</span>
+              <input id="sim-grav" type="number" step="0.1" min="0" max="25" value="9.81" class="input mono" />
+            </label>
+          </div>
+
+          <!-- Custom Fluid Inputs -->
+          <div id="custom-fluid-box" class="pane-section hidden">
+            <h4 class="small muted">Custom Fluid Properties</h4>
+            <div class="form-grid">
+              <label><span>ρ (kg/m³)</span><input id="cf-rho" type="number" value="998" class="input mono" /></label>
+              <label><span>μ (Pa·s)</span><input id="cf-mu" type="number" step="0.0001" value="0.001" class="input mono" /></label>
+              <label><span>c_p (J/kg·K)</span><input id="cf-cp" type="number" value="4180" class="input mono" /></label>
+              <label><span>P_vap (Pa)</span><input id="cf-pv" type="number" value="3000" class="input mono" /></label>
+            </div>
+          </div>
+
+          <!-- Fluid Live Preview -->
+          <div id="fluid-preview" class="mat-card mono small"></div>
+
+          <!-- Thermal & Solar Controls -->
+          <div class="pane-section">
+            <div class="section-head">
+              <h3>Thermal &amp; Solar Radiation</h3>
+              <label class="check"><input id="sim-thermal" type="checkbox" checked /><span>Heat Transfer</span></label>
+            </div>
+            <label class="check"><input id="sim-solar" type="checkbox" checked /><span>Enable Time-of-Day Sunlight (3D Raytracing)</span></label>
+            <div id="solar-fields" class="form-grid mt-2">
+              <label>
+                <span>Time of Day (hr)</span>
+                <input id="sim-tod" type="number" step="0.25" min="5" max="19" value="12.5" class="input mono" />
+              </label>
+              <label>
+                <span>Peak Solar (W/m²)</span>
+                <input id="sim-irr" type="number" step="25" min="0" max="1300" value="950" class="input mono" />
+              </label>
+              <label class="span-2">
+                <span>Site Latitude (°N/S, e.g. Manila 14.6°)</span>
+                <input id="sim-lat" type="number" step="0.5" min="-60" max="60" value="14.6" class="input mono" />
+              </label>
+            </div>
+          </div>
+
+          <button id="btn-run-sim" class="btn btn-primary btn-block btn-lg" type="button">Run 3D Simulation</button>
+          <p id="sim-error-note" class="error-note hidden"></p>
+        </div>
+
+        <!-- TAB 3: COMPUTATIONS & EXPORT -->
+        <div id="pane-comp" class="insp-pane hidden">
+          <div class="pane-section">
+            <div class="btn-row">
+              <button id="btn-copy-report" class="btn btn-secondary" type="button">Copy Report</button>
+              <button id="btn-dl-report" class="btn btn-ghost" type="button" disabled>Download .TXT</button>
+              <button id="btn-dl-of" class="btn btn-ghost hidden" type="button">OpenFOAM .ZIP</button>
+            </div>
+          </div>
+          <div id="comp-cards" class="comp-cards">
+            <p class="small muted">Run a 3D simulation to generate substituted Reynolds, Bernoulli, force/drag, heat transfer, and solar computations for your model.</p>
+          </div>
+          <div class="pane-section">
+            <h3>Per-Part Material &amp; Surface Schedule</h3>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr><th>Part</th><th>Material</th><th>T_peak</th><th>P_avg</th><th>k / α</th></tr>
+                </thead>
+                <tbody id="comp-part-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+          <div class="pane-section">
+            <h3>Full Engineering Report</h3>
+            <pre id="comp-report-pre" class="report-pre">—</pre>
+          </div>
+        </div>
+      </aside>
+    </main>
+
+    <!-- ==================== MODE 2: HYDRAULIC RAM PUMP TRANSIENT LAB ==================== -->
+    <main id="view-ram" class="workspace hidden">
+      <div class="viewport-col">
+        <div class="panel-card">
+          <div class="panel-card-head">
+            <strong>Hydraulic Ram Pump — 1D MOC Water-Hammer Wave Visualizer</strong>
+            <div class="btn-row">
+              <span id="ram-cav-pill" class="badge badge-err hidden">Cavitation Detected</span>
+              <span id="ram-phase-lbl" class="badge">Live Transient</span>
+            </div>
+          </div>
+          <canvas id="ram-canvas" class="ram-canvas"></canvas>
+        </div>
+
+        <div class="metrics-grid">
+          <div class="metric-card"><span class="metric-label">Peak Hammer Press</span><strong id="rm-peak" class="mono metric-val">—</strong><span id="rm-jouk" class="metric-sub">Joukowsky —</span></div>
+          <div class="metric-card"><span class="metric-label">Air Chamber</span><strong id="rm-airp" class="mono metric-val">—</strong><span id="rm-airv" class="metric-sub">Air pocket —</span></div>
+          <div class="metric-card"><span class="metric-label">Delivered Flow</span><strong id="rm-qdel" class="mono metric-val">—</strong><span id="rm-yield" class="metric-sub">Yield —</span></div>
+          <div class="metric-card"><span class="metric-label">Waste Runoff</span><strong id="rm-qw" class="mono metric-val">—</strong><span id="rm-bpm" class="metric-sub">Beats —</span></div>
+          <div class="metric-card"><span class="metric-label">D'Aubuisson Eff.</span><strong id="rm-eff" class="mono metric-val">—</strong><span id="rm-effr" class="metric-sub">Rankine —</span></div>
+          <div class="metric-card"><span class="metric-label">Wave Speed (c)</span><strong id="rm-wave" class="mono metric-val">—</strong><span id="rm-re" class="metric-sub">Re —</span></div>
+        </div>
+
+        <div class="panel-card">
+          <div class="panel-card-head">
+            <strong>Water-Hammer Pressure &amp; Drive Velocity Waveforms</strong>
+            <span class="small muted">Orange: Pump Body (kPa) · Blue: Air Chamber (kPa) · Green: Drive Velocity (m/s)</span>
+          </div>
+          <canvas id="ram-scope" class="scope-canvas"></canvas>
+        </div>
+
+        <div class="panel-card">
+          <div class="panel-card-head">
+            <strong>Engineering Computation Sheet (1D Method of Characteristics)</strong>
+            <button id="btn-ram-copy" class="btn btn-secondary btn-xs" type="button">Copy Sheet</button>
+          </div>
+          <pre id="ram-report" class="report-pre">—</pre>
+        </div>
+      </div>
+
+      <aside class="inspector">
+        <div class="pane-section">
+          <h3>Site Elevations &amp; Pipe</h3>
+          <div class="form-grid">
+            <label><span>Supply Head H_s (m)</span><input id="rp-hs" type="number" step="0.1" value="2.5" class="input mono" /></label>
+            <label><span>Delivery Head H_d (m)</span><input id="rp-hd" type="number" step="0.5" value="12.0" class="input mono" /></label>
+            <label><span>Drive Length L_d (m)</span><input id="rp-ld" type="number" step="0.5" value="12.0" class="input mono" /></label>
+            <label><span>Pipe Dia D (mm)</span><input id="rp-dd" type="number" step="5" value="50" class="input mono" /></label>
+            <label class="span-2">
+              <span>Pipe Material (from shared database)</span>
+              <select id="rp-mat" class="select"></select>
+            </label>
+            <label><span>Water Temp (°C)</span><input id="rp-tw" type="number" step="1" min="2" max="90" value="24" class="input mono" /></label>
+            <label><span>Gravity g (m/s²)</span><input id="rp-g" type="number" step="0.05" value="9.81" class="input mono" /></label>
+            <label><span>Valve v_crit (m/s)</span><input id="rp-vcrit" type="number" step="0.05" value="1.20" class="input mono" /></label>
+            <label><span>Air Chamber (L)</span><input id="rp-air" type="number" step="0.5" value="6.0" class="input mono" /></label>
+            <label><span>Duration (s)</span><input id="rp-dur" type="number" step="1" min="3" max="20" value="10" class="input mono" /></label>
+            <label class="check self-end"><input id="rp-unprimed" type="checkbox" /><span>Unprimed Start</span></label>
+          </div>
+          <button id="btn-ram-run" class="btn btn-primary btn-block mt-3" type="button">Solve Ram Pump Transient</button>
+          <p class="small muted mt-2">Try changing Pipe Material from <b>Galvanized Steel</b> to <b>PVC</b> or raising Water Temp to <b>80 °C</b> to trigger live cavitation analysis.</p>
+        </div>
+      </aside>
+    </main>
+  </div>
+
+  <!-- MODAL: IMPORT 3D CAD MODEL -->
+  <div id="modal-upload" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="upload-title">
+    <div class="modal-card">
+      <div class="section-head">
+        <h2 id="upload-title">Import 3D Model (SketchUp / AutoCAD / Blender)</h2>
+        <button id="btn-close-upload" class="mini-close" type="button">&times;</button>
+      </div>
+      <p class="small muted">Export your exact-measurement CAD model as <b>.glb/.gltf</b> or <b>.obj (+ .mtl)</b> to keep every component &amp; material name for automatic classification. <b>.stl</b> and <b>.ply</b> are also supported.</p>
+      <div class="form-grid mt-2">
+        <label class="span-2">
+          <span>3D Mesh File (.glb, .gltf, .obj, .stl, .ply)</span>
+          <input id="up-file" type="file" accept=".glb,.gltf,.obj,.stl,.ply" class="input" />
+        </label>
+        <label class="span-2">
+          <span>Optional .MTL Material File (for .obj)</span>
+          <input id="up-mtl" type="file" accept=".mtl" class="input" />
+        </label>
+        <label>
+          <span>Model Units</span>
+          <select id="up-unit" class="select">
+            <option value="m" selected>Meters (m)</option>
+            <option value="cm">Centimeters (cm)</option>
+            <option value="mm">Millimeters (mm — AutoCAD/STL)</option>
+            <option value="ft">Feet (ft — SketchUp US)</option>
+            <option value="in">Inches (in)</option>
+          </select>
+        </label>
+        <label>
+          <span>Up Axis</span>
+          <select id="up-axis" class="select">
+            <option value="y" selected>Y-Up (glTF / Blender / Three.js)</option>
+            <option value="z">Z-Up (AutoCAD / SketchUp / CAD)</option>
+          </select>
+        </label>
+      </div>
+      <p id="up-error" class="error-note hidden"></p>
+      <div class="btn-row-end mt-3">
+        <button id="btn-cancel-upload" class="btn btn-ghost" type="button">Cancel</button>
+        <button id="btn-submit-upload" class="btn btn-primary" type="button">Import &amp; Auto-Classify</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: ADD 3D PART / PORT -->
+  <div id="modal-addpart" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="addpart-title">
+    <div class="modal-card">
+      <div class="section-head">
+        <h2 id="addpart-title">Add Exact-Dimension 3D Part or Flow Port</h2>
+        <button id="btn-close-addpart" class="mini-close" type="button">&times;</button>
+      </div>
+      <div class="form-grid mt-2">
+        <label class="span-2"><span>Part Name</span><input id="ap-name" type="text" class="input" value="New Wall Panel" /></label>
+        <label>
+          <span>Shape</span>
+          <select id="ap-kind" class="select">
+            <option value="box">Solid Box / Wall / Slab</option>
+            <option value="pipe">Hollow Pipe / Tube (Y-axis)</option>
+            <option value="cylinder">Solid Cylinder</option>
+          </select>
+        </label>
+        <label>
+          <span>Role</span>
+          <select id="ap-role" class="select">
+            <option value="solid">Solid Structure</option>
+            <option value="cutout">Opening / Window Cutout</option>
+            <option value="inlet">Flow Inlet Port</option>
+            <option value="outlet">Flow Outlet Port</option>
+            <option value="fan">Mechanical Fan / Blower</option>
+            <option value="heater">Heat Source Block</option>
+          </select>
+        </label>
+        <label class="span-2"><span>Material</span><select id="ap-mat" class="select"></select></label>
+        <label><span>Center X (m)</span><input id="ap-x" type="number" step="0.25" value="0" class="input mono" /></label>
+        <label><span>Center Y (m)</span><input id="ap-y" type="number" step="0.25" value="1.5" class="input mono" /></label>
+        <label><span>Center Z (m)</span><input id="ap-z" type="number" step="0.25" value="0" class="input mono" /></label>
+        <label><span>Tilt Z (°)</span><input id="ap-tilt" type="number" step="1" value="0" class="input mono" /></label>
+        <label><span>Width / Dia (m)</span><input id="ap-w" type="number" step="0.1" value="2.0" class="input mono" /></label>
+        <label><span>Height / Len (m)</span><input id="ap-h" type="number" step="0.1" value="2.5" class="input mono" /></label>
+        <label class="span-2"><span>Depth (m, Box)</span><input id="ap-d" type="number" step="0.1" value="0.4" class="input mono" /></label>
+      </div>
+      <div class="btn-row-end mt-3">
+        <button id="btn-cancel-addpart" class="btn btn-ghost" type="button">Cancel</button>
+        <button id="btn-submit-addpart" class="btn btn-primary" type="button">Create 3D Part</button>
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="/static/js/app.js"></script>
+</body>
+</html>

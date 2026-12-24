@@ -1,0 +1,11 @@
+fastapi
+uvicorn[standard]
+pydantic
+numpy
+scipy
+trimesh
+numba
+python-multipart
+pillow
+pytest
+httpx
